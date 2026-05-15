@@ -73,9 +73,9 @@
 
 ## 📝 更新日志 / Changelog
 
-完整变更见 GitHub Release: <https://github.com/xiebenshuai/ImmersiveChineseVoice/releases/tag/v3.1.0>
+完整变更见 GitHub Release: <https://github.com/bensenx/ImmersiveChineseVoice/releases/tag/v3.1.0>
 
-源代码: <https://github.com/xiebenshuai/ImmersiveChineseVoice>
+源代码: <https://github.com/bensenx/ImmersiveChineseVoice>
 
 ---
 
