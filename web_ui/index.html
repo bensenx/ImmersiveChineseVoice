@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <title data-i18n="app.title">中文语音生成器 — MO2</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"
+          integrity="sha384-2huaZvOR9iDzHqslqwpR87isEmrfxqyWOF7hr7BY6KG0+hVKLoEXMPUJw3ynWuhO"
+          crossorigin="anonymous"></script>
+</head>
+<body>
+  <div class="lang-toggle" id="lang-toggle">
+    <button data-lang="zh" class="active" data-i18n="lang.zh">中文</button>
+    <button data-lang="en" data-i18n="lang.en">EN</button>
+  </div>
+
+  <header>
+    <h1 data-i18n="app.header">中文语音生成器</h1>
+    <nav id="stepper"></nav>
+  </header>
+
+  <main>
+    <!-- Step 1: Configuration -->
+    <section id="step-config" class="step active">
+      <h2 data-i18n="step1.title">步骤 1 — 配置</h2>
+      <label>
+        <span data-i18n="step1.mo2_label">MO2 目录</span>
+        <input id="mo2-path" type="text" placeholder="G:\JIZIYU\JIZIYU" data-i18n-attr="placeholder:step1.mo2_ph">
+      </label>
+      <label>
+        <span data-i18n="step1.csv_label">LazyVoiceFinder CSV</span>
+        <input id="csv-path" type="text" placeholder="G:\path\to\LazyVoiceFinder.csv" data-i18n-attr="placeholder:step1.csv_ph">
+      </label>
+      <label>
+        <span data-i18n="step1.engine_label">TTS 引擎 / TTS Engine</span>
+        <select id="tts-engine">
+          <option value="voxcpm">VoxCPM2 (推荐 / Recommended, ~8 GB VRAM)</option>
+          <option value="indextts2">IndexTTS2 (~6 GB VRAM)</option>
+          <option value="qwen">Qwen3-TTS (~8 GB VRAM)</option>
+          <option value="fish">Fish Speech S2 (~12 GB VRAM)</option>
+        </select>
+        <small class="hint" data-i18n="step1.engine_hint">未安装的引擎会被禁用。重新运行 install_dependencies.bat 即可添加（支持多选）。/ Disabled engines are not installed yet. Re-run install_dependencies.bat to add more (supports multi-select).</small>
+      </label>
+
+      <div class="help-block">
+        <h4 data-i18n="step1.help.title">字段说明</h4>
+        <ul>
+          <li data-i18n="step1.help.mo2">MO2 目录：Mod Organizer 2 的实例根目录，里面应该含有 mods/、profiles/ 等子文件夹。</li>
+          <li data-i18n="step1.help.csv">LazyVoiceFinder CSV：由 LazyVoiceFinder（Skyrim SE 模组）导出的中英文对照表，是中文文本的唯一来源。</li>
+          <li data-i18n="step1.help.engine">TTS 引擎：用于声音克隆的模型。VoxCPM2 显存占用最低且口型最自然；其它引擎按需选择。</li>
+        </ul>
+        <div class="mistake">
+          <strong data-i18n="step1.help.mistakes_title">常见错误</strong>
+          <p data-i18n="step1.help.mistakes">把 MO2 的 mods 子文件夹（而不是实例根目录）填进去；CSV 路径指向了空文件或英文版表；未先在 MO2 中启用对应模组就开始扫描。</p>
+        </div>
+      </div>
+
+      <button id="btn-scan" data-i18n="step1.btn_scan">扫描 MO2</button>
+      <button id="btn-preview-output" class="btn-secondary" data-i18n="step1.btn_preview_output">预览已生成的语音</button>
+    </section>
+
+    <!-- Preview: generated output voices (accessible without re-scan) -->
+    <section id="step-preview" class="step">
+      <h2 data-i18n="preview.title">预览已生成的语音</h2>
+      <div id="preview-summary" class="summary"></div>
+      <div class="toolbar">
+        <button id="btn-preview-back" class="btn-secondary" data-i18n="preview.btn_back">← 返回配置</button>
+        <input id="preview-search" placeholder="按文件名 / 语音类型 / 插件 / 文本搜索…" data-i18n-attr="placeholder:preview.search_ph">
+      </div>
+      <div id="preview-list" class="voice-list"></div>
+    </section>
+
+    <!-- Step 2: Mod Selection -->
+    <section id="step-mods" class="step">
+      <h2 data-i18n="step2.title">步骤 2 — 选择模组</h2>
+      <p class="help" data-i18n="step2.intro">
+        只有 CSV 中已有中文翻译的语音文件才能被转换。覆盖率过低的模组需要先补翻译。
+      </p>
+
+      <div class="help-block">
+        <ul>
+          <li data-i18n="step2.help.coverage">覆盖率徽章颜色：绿色 ≥80% 可放心生成；黄色 30–80% 部分缺翻译；红色 &lt;30% 几乎无中文文本，建议跳过。</li>
+          <li data-i18n="step2.help.vanilla">原版 BSA：Skyrim 自带的语音存档（Voices.bsa / Voices_en0.bsa）。生成后可让旁支 NPC 也说中文。</li>
+        </ul>
+        <div class="mistake">
+          <p data-i18n="step2.help.scale">提示：勾选过多模组会让本次批处理需要数小时。建议先用少量模组验证流程，再做完整批处理。</p>
+        </div>
+      </div>
+
+      <input id="mod-search" placeholder="筛选模组…" data-i18n-attr="placeholder:step2.search_ph">
+
+      <details open><summary><span data-i18n="step2.group.vanilla">原版游戏 BSA</span> <span class="group-stats" data-group="vanilla"></span></summary>
+        <div class="group-toolbar">
+          <button type="button" class="btn-secondary btn-select-all" data-group="vanilla" data-i18n="step2.btn_select_all">全选可见</button>
+          <button type="button" class="btn-secondary btn-deselect-all" data-group="vanilla" data-i18n="step2.btn_deselect_all">取消全选</button>
+        </div>
+        <div id="group-vanilla"></div>
+      </details>
+      <details open><summary><span data-i18n="step2.group.loose">含散装音频的模组（自动勾选）</span> <span class="group-stats" data-group="loose"></span></summary>
+        <div class="group-toolbar">
+          <button type="button" class="btn-secondary btn-select-all" data-group="loose" data-i18n="step2.btn_select_all">全选可见</button>
+          <button type="button" class="btn-secondary btn-deselect-all" data-group="loose" data-i18n="step2.btn_deselect_all">取消全选</button>
+        </div>
+        <div id="group-loose"></div>
+      </details>
+      <details><summary><span data-i18n="step2.group.bsa">仅 BSA 内含音频的模组</span> <span class="group-stats" data-group="bsa"></span></summary>
+        <div class="group-toolbar">
+          <button type="button" class="btn-secondary btn-select-all" data-group="bsa" data-i18n="step2.btn_select_all">全选可见</button>
+          <button type="button" class="btn-secondary btn-deselect-all" data-group="bsa" data-i18n="step2.btn_deselect_all">取消全选</button>
+        </div>
+        <div id="group-bsa"></div>
+      </details>
+
+      <button id="btn-review" data-i18n="step2.btn_review">下一步：审阅语音文件</button>
+    </section>
+
+    <!-- Step 3: Voice review -->
+    <section id="step-review" class="step">
+      <h2 data-i18n="step3.title">步骤 3 — 审阅语音文件</h2>
+
+      <div class="help-block">
+        <ul>
+          <li data-i18n="step3.help.special">Special.csv（屏蔽名单）：把不需要中文化的语音条目放入；常见用法是排除战吼、叹息、纯语气词等。</li>
+          <li data-i18n="step3.help.whitelist">Whitelist.csv（白名单）：按 (文件名, 语音类型, 插件) 三元组强制保留某条语音，即使它命中了过滤规则。</li>
+          <li data-i18n="step3.help.skip">勾选「跳过」= 当次不生成 + 自动写入 Special.csv 黑名单；下次刷新或重跑仍会跳过，无需重复勾选。</li>
+        </ul>
+      </div>
+
+      <div id="review-summary" class="summary"></div>
+      <div class="toolbar">
+        <button id="btn-back-to-mods" class="btn-secondary" data-i18n="step3.btn_back">← 返回模组选择</button>
+        <input id="review-search" placeholder="按文件名 / 语音类型 / 插件 / 文本搜索…" data-i18n-attr="placeholder:step3.search_ph">
+        <button id="btn-start-process" data-i18n="step3.btn_start">开始生成</button>
+      </div>
+      <div class="toolbar filter-toolbar">
+        <span class="toolbar-label" data-i18n="step3.filter_label">过滤规则：</span>
+        <button id="btn-open-special" class="btn-secondary" type="button" data-i18n="step3.btn_open_special">打开 Special.csv（屏蔽名单）</button>
+        <button id="btn-open-whitelist" class="btn-secondary" type="button" data-i18n="step3.btn_open_whitelist">打开 Whitelist.csv（白名单）</button>
+        <button id="btn-refresh-filter" class="btn-secondary" type="button" data-i18n="step3.btn_refresh_filter">编辑后重新应用</button>
+        <span id="filter-summary" class="toolbar-label"></span>
+      </div>
+      <div id="voice-list-header" class="voice-row review-row voice-list-header">
+        <span></span>
+        <span data-i18n="step3.header_file">文件</span>
+        <span data-i18n="step3.header_text">中文文本</span>
+        <span data-i18n="step3.header_skip" data-i18n-attr="title:step3.header_skip_tooltip" title="勾选 = 跳过此条 + 自动加入 Special.csv 黑名单（下次刷新或重跑都会跳过）">跳过 ➜ Special.csv</span>
+      </div>
+      <div id="voice-list" class="voice-list"></div>
+    </section>
+
+    <!-- Step 4: Processing -->
+    <section id="step-process" class="step">
+      <h2 data-i18n="step4.title">步骤 4 — 生成中</h2>
+
+      <div class="help-block">
+        <strong data-i18n="step4.legend.title">阶段说明</strong>
+        <ol>
+          <li data-i18n="step4.legend.prepare">准备：解包 BSA、拼接工作列表（通常 1–3 分钟）。</li>
+          <li data-i18n="step4.legend.generate">生成：调用 TTS 引擎合成中文语音，最耗时的一步（按文件数线性增长）。</li>
+          <li data-i18n="step4.legend.lip">口型：调用 Runalip 根据拼音生成 .lip 文件（每 500 条批处理一次）。</li>
+          <li data-i18n="step4.legend.pack">打包：WAV → XWM → FUZ，体积压缩 + 引擎可读格式。</li>
+          <li data-i18n="step4.legend.deploy">部署：把生成结果安装为 MO2 模组 ChineseVoicePack_Auto。</li>
+        </ol>
+      </div>
+
+      <div id="phase-indicator" class="phase"></div>
+      <progress id="progress-bar" value="0" max="100"></progress>
+      <div id="progress-meta"></div>
+      <div id="process-log" class="log"></div>
+      <button id="btn-pause" data-i18n="step4.btn_pause">暂停</button>
+      <button id="btn-cancel" data-i18n="step4.btn_cancel">取消</button>
+    </section>
+
+    <!-- Step 5: Complete -->
+    <section id="step-complete" class="step">
+      <h2 data-i18n="step5.title">步骤 5 — 完成</h2>
+      <div id="complete-summary"></div>
+      <div class="instructions">
+        <h3 data-i18n="step5.activation.title">在 MO2 中启用中文语音：</h3>
+        <ol>
+          <li data-i18n="step5.activation.step1">打开 Mod Organizer 2。</li>
+          <li data-i18n="step5.activation.step2">按 F5 刷新模组列表。</li>
+          <li data-i18n="step5.activation.step3">勾选左侧列表中的 ChineseVoicePack_Auto。</li>
+          <li data-i18n="step5.activation.step4">将该模组拖到左侧列表底部（确保它覆盖其它语音模组）。</li>
+          <li data-i18n="step5.activation.step5">通过 SKSE 启动游戏。</li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Edit-and-regenerate modal -->
+    <div id="edit-modal" class="modal hidden">
+      <div class="modal-content edit-modal-content">
+        <h3 data-i18n="modal.edit.title">编辑中文文本并重新生成</h3>
+        <p class="modal-meta" id="edit-modal-meta"></p>
+        <textarea id="edit-text" rows="4"></textarea>
+        <div class="modal-actions">
+          <button id="btn-regen-cancel" class="btn-secondary" data-i18n="modal.edit.btn_cancel">取消</button>
+          <button id="btn-regen-confirm" data-i18n="modal.edit.btn_confirm">重新生成</button>
+        </div>
+        <p id="edit-modal-status" class="modal-status"></p>
+      </div>
+    </div>
+
+    <!-- Resume modal -->
+    <div id="resume-modal" class="modal hidden">
+      <div class="modal-content">
+        <h3 data-i18n="modal.resume.title">检测到未完成的会话</h3>
+        <p id="resume-details"></p>
+        <button id="btn-resume-continue" data-i18n="modal.resume.btn_continue">继续</button>
+        <button id="btn-resume-fresh" data-i18n="modal.resume.btn_fresh">从头开始</button>
+      </div>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

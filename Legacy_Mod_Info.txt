@@ -1,0 +1,96 @@
+INIGO CHINESE VOICE ADDON - AI REVOICED - 1.0
+
+This mod replaces Inigo's original English voice lines with high-quality Chinese AI voiceovers, generated using the advanced IndexTTS2 model to clone Inigo's unique timbre and emotion.
+
+Includes fully synchronized .LIP files for correct mouth movements.
+
+
+
+:: REQUIREMENTS ::
+
+• Skyrim Special Edition / Anniversary Edition
+• INIGO (The original mod) - https://www.nexusmods.com/skyrimspecialedition/mods/1461
+• Inigo Chinese Translation (Text) - Highly recommended to match the subtitles
+
+
+
+:: FEATURES ::
+
+• Over 7000+ voice lines fully dubbed in Chinese
+• Uses IndexTTS2 technology for high-fidelity voice cloning, preserving Inigo's unique personality and tone
+• Includes generated .LIP files for accurate lip-syncing
+• Seamless integration: "Action-only" audio files (e.g., whistling, sighing) are preserved from the original English version for maximum authenticity
+• High-quality 44.1kHz audio sampling
+
+
+
+:: INSTALLATION ::
+
+1. Install the original INIGO mod first.
+2. Install this mod using your mod manager (MO2/Vortex) and let it OVERWRITE the original Inigo files.
+   - OR -
+   Manually extract the contents of this archive into your Skyrim Data folder, overwriting when prompted.
+   
+   (Ensure the file structure is: Data/sound/voice/inigo.esp/...)
+
+3. Enjoy your journey with a Chinese-speaking Inigo!
+
+
+
+:: RECOMMENDED MODS ::
+
+- Inigo Chinese Translation (Text): To ensure subtitles match the spoken lines.
+- Fuz Ro D-oh - Silent Voice: Not strictly required as all lines are voiced, but always good to have.
+
+
+
+:: KNOWN ISSUES ::
+
+• While we strive for perfection, AI generation may occasionally have minor pronunciation quirks with complex proper nouns.
+• Some very short emotional sounds might differ slightly from the original, though we have preserved most original SFX.
+
+
+
+:: CREDITS ::
+
+♦ Smartbluecat for creating the amazing INIGO and his original voice performance.
+♦ IndexTTS Team for the IndexTTS2 model.
+♦ Runalip for lip-sync generation.
+♦ This voice pack was generated using a custom Python automation pipeline.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

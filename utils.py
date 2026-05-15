@@ -1,0 +1,434 @@
+"""
+Shared utilities for the ChineseVoiceProject.
+Audio conversion, FUZ parsing, pinyin generation, file indexing, path resolution,
+generation manifest for incremental builds.
+"""
+import os
+import struct
+import subprocess
+import logging
+import re
+import csv
+import json
+import hashlib
+import shutil
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+# ============ Path Resolution ============
+
+def _find_executable(local_path: Path, system_name: str) -> Path:
+    """Find a tool: prefer project-local, fall back to system PATH."""
+    if local_path.exists():
+        return local_path
+    return Path(system_name)
+
+
+FFMPEG_EXE = _find_executable(PROJECT_ROOT / "ffmpeg" / "bin" / "ffmpeg.exe", "ffmpeg")
+FFPROBE_EXE = _find_executable(PROJECT_ROOT / "ffmpeg" / "bin" / "ffprobe.exe", "ffprobe")
+RUNALIP_EXE = PROJECT_ROOT / "Tools" / "Runalip" / "Runalip.exe"
+INDEXTTS_DIR = PROJECT_ROOT / "index-tts"
+
+# ============ Audio Utilities ============
+
+def extract_fuz_audio(fuz_path, output_xwm_path):
+    """Extract audio data (XWM) from a Skyrim FUZ file.
+
+    Returns True on success, False on failure.
+    """
+    try:
+        with open(fuz_path, 'rb') as f:
+            header = f.read(4)
+            if header != b'FUZE':
+                return False
+            f.read(4)  # Version
+            lip_size_bytes = f.read(4)
+            if len(lip_size_bytes) < 4:
+                return False
+            lip_size = struct.unpack('I', lip_size_bytes)[0]
+            f.seek(lip_size, 1)
+            audio_data = f.read()
+            if not audio_data:
+                return False
+            with open(output_xwm_path, 'wb') as out_f:
+                out_f.write(audio_data)
+            return True
+    except Exception as e:
+        logger.error(f"FUZ extraction failed for {fuz_path}: {e}")
+        return False
+
+
+def convert_audio_to_wav(source_path, output_wav_path, temp_dir=None, sample_rate=44100):
+    """Convert any audio file to mono WAV using FFmpeg.
+    Handles .fuz files by extracting audio first.
+
+    Returns True on success, False on failure.
+    """
+    if temp_dir is None:
+        temp_dir = PROJECT_ROOT / "temp_processing"
+        temp_dir.mkdir(exist_ok=True)
+
+    temp_xwm = None
+    input_path = source_path
+
+    if Path(source_path).suffix.lower() == '.fuz':
+        temp_xwm = Path(temp_dir) / f"{Path(source_path).stem}_temp_{os.getpid()}.xwm"
+        if extract_fuz_audio(source_path, temp_xwm):
+            input_path = temp_xwm
+        else:
+            logger.warning(f"FUZ extraction failed, trying direct conversion: {source_path}")
+
+    cmd = [
+        str(FFMPEG_EXE), '-y',
+        '-i', str(input_path),
+        '-ac', '1', '-ar', str(sample_rate),
+        '-c:a', 'pcm_s16le',
+        str(output_wav_path),
+        '-loglevel', 'error',
+    ]
+
+    try:
+        startupinfo = None
+        if os.name == 'nt':
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        subprocess.run(cmd, check=True, startupinfo=startupinfo)
+        return True
+    except subprocess.CalledProcessError:
+        logger.error(f"Audio conversion failed: {source_path}")
+        return False
+    finally:
+        if temp_xwm and Path(temp_xwm).exists():
+            try:
+                os.remove(temp_xwm)
+            except OSError:
+                pass
+
+
+def get_audio_duration(file_path):
+    """Get audio duration in seconds using FFprobe.
+
+    Returns duration as float, or None on failure.
+    """
+    try:
+        cmd = [
+            str(FFPROBE_EXE), '-v', 'error',
+            '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1',
+            str(file_path),
+        ]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        return float(result.stdout.strip())
+    except Exception as e:
+        logger.warning(f"Cannot get audio duration for {file_path}: {e}")
+        return None
+
+
+# ============ Text Utilities ============
+
+def get_pinyin_text(chinese_text):
+    """Convert Chinese text to toneless pinyin for Runalip/FaceFX.
+
+    Strips all punctuation from the result.
+    """
+    from pypinyin import pinyin, Style
+    result = pinyin(chinese_text, style=Style.NORMAL, heteronym=False)
+    pinyin_list = [item[0] for item in result]
+    pinyin_str = " ".join(pinyin_list)
+    return re.sub(r'[^\w\s]', '', pinyin_str).strip()
+
+
+# ============ File Indexing ============
+
+VALID_AUDIO_EXTENSIONS = {'.xwm', '.wav', '.fuz', '.wmv', '.mp3'}
+
+
+def build_file_index(source_root):
+    """Walk source_root and build {stem_lowercase: [Path, ...]} index.
+
+    Supports multiple files with the same stem in different directories.
+    """
+    logger.info(f"Building file index: {source_root} ...")
+    file_index = {}
+
+    for root, _, files in os.walk(source_root):
+        for file in files:
+            path = Path(root) / file
+            if path.suffix.lower() in VALID_AUDIO_EXTENSIONS:
+                stem = path.stem.lower()
+                if stem not in file_index:
+                    file_index[stem] = []
+                file_index[stem].append(path)
+
+    logger.info(f"Index complete: {len(file_index)} unique file stems.")
+    return file_index
+
+
+def match_source_file(possible_paths, csv_plugin, csv_voice_type, source_root):
+    """Match a source file from candidates using Plugin/VoiceType.
+
+    Three-tier matching: exact (Plugin+VoiceType) → single candidate → VoiceType only.
+    Returns matched Path, or None.
+    """
+    csv_plugin_l = csv_plugin.strip().lower()
+    csv_voice_type_l = csv_voice_type.strip().lower()
+
+    # Strategy 1: Exact match (Plugin + VoiceType)
+    for path in possible_paths:
+        try:
+            rel_parts = path.relative_to(source_root).parts
+            if len(rel_parts) >= 2:
+                if rel_parts[0].lower() == csv_plugin_l and rel_parts[1].lower() == csv_voice_type_l:
+                    return path
+        except ValueError:
+            continue
+
+    # Strategy 2: Single candidate
+    if len(possible_paths) == 1:
+        return possible_paths[0]
+
+    # Strategy 3: VoiceType only
+    for path in possible_paths:
+        if path.parent.name.lower() == csv_voice_type_l:
+            return path
+
+    return None
+
+
+# ============ Runalip Helpers ============
+
+def run_runalip(csv_rows, src_voice_root, label="default"):
+    """Generate LIP files using Runalip.
+
+    IMPORTANT: Runalip lip-syncs from PHONEMES, not Chinese characters.
+    `Dialogue 2` MUST contain ASCII toneless pinyin (call `get_pinyin_text()`
+    on Chinese input first). Passing raw Chinese characters causes Runalip
+    to silently produce zero `.lip` files — no error, just an empty output.
+    See CLAUDE.md → "Runalip CSV Requirements".
+
+    Args:
+        csv_rows: List of dicts with keys: State, Plugin, File Name, Voice Type, Dialogue 1, Dialogue 2
+        src_voice_root: Path to the voice root directory where WAV files are located
+        label: Label for temp directories/files (avoid collisions)
+
+    Returns number of LIP files successfully placed.
+    """
+    if not csv_rows:
+        return 0
+
+    if not RUNALIP_EXE.exists():
+        logger.error(f"Runalip not found: {RUNALIP_EXE}")
+        return 0
+
+    # Write Runalip CSV
+    output_base = Path(src_voice_root).parent.parent  # Go up from sound/voice to Output_CN
+    runalip_csv_path = output_base / f"runalip_{label}.csv"
+    csv_headers = ["State", "Plugin", "File Name", "Voice Type", "Dialogue 1", "Dialogue 2"]
+
+    with open(runalip_csv_path, 'w', encoding='utf-8-sig', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=csv_headers, lineterminator='\r\n')
+        writer.writeheader()
+        writer.writerows(csv_rows)
+
+    # Temp directory for LIP output
+    lip_gen_dir = PROJECT_ROOT / f"Temp_{label}_Lip_Output"
+    if lip_gen_dir.exists():
+        shutil.rmtree(lip_gen_dir)
+    lip_gen_dir.mkdir(exist_ok=True)
+
+    cmd = [
+        str(RUNALIP_EXE), "-genlips", "SSE",
+        str(runalip_csv_path),
+        str(src_voice_root),
+        str(lip_gen_dir),
+    ]
+
+    move_count = 0
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', cwd=str(output_base),
+        )
+
+        line_count = 0
+        for line in proc.stdout:
+            line_count += 1
+            if line_count < 10 or line_count % 100 == 0:
+                print(f"[Runalip] {line.strip()}")
+        try:
+            proc.wait(timeout=300)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            logger.error("Runalip timed out after 300s, killed process.")
+            return 0
+
+        # Move generated LIP files back to voice root
+        for lip_file in lip_gen_dir.rglob("*.lip"):
+            rel_path = lip_file.relative_to(lip_gen_dir)
+            target = Path(src_voice_root) / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(lip_file), str(target))
+            move_count += 1
+
+        logger.info(f"Runalip complete: {move_count} LIP files placed.")
+    except Exception as e:
+        logger.error(f"Runalip error: {e}")
+    finally:
+        if lip_gen_dir.exists():
+            shutil.rmtree(lip_gen_dir)
+        # Clean up temp CSV
+        try:
+            os.remove(runalip_csv_path)
+        except OSError as e:
+            logger.debug(f"Cleanup failed for {runalip_csv_path}: {e}")
+
+    return move_count
+
+
+# ============ Progress Tracking ============
+
+class ProgressTracker:
+    """Simple progress tracker with ETA and throughput."""
+
+    def __init__(self, total, task_name="Processing", report_every=50):
+        self.total = total
+        self.task_name = task_name
+        self.report_every = report_every
+        self.completed = 0
+        self.start_time = time.time()
+
+    def advance(self):
+        self.completed += 1
+        if self.completed % self.report_every == 0 or self.completed == self.total:
+            elapsed = time.time() - self.start_time
+            rate = self.completed / elapsed if elapsed > 0 else 0
+            remaining = (self.total - self.completed) / rate if rate > 0 else 0
+            logger.info(
+                f"[{self.task_name}] {self.completed}/{self.total} "
+                f"({self.completed / self.total * 100:.1f}%) "
+                f"| {rate:.1f} items/s | ETA: {remaining / 60:.0f}min"
+            )
+
+
+# ============ Generation Manifest ============
+
+class GenerationManifest:
+    """Tracks which files have been generated, enabling incremental re-runs.
+
+    Stores a hash of the Chinese text for each entry. On re-run, only
+    regenerates files where the text has changed or the output is missing.
+
+    Manifest file: Output_CN/generation_manifest.json
+    Uses a lockfile to prevent concurrent corruption.
+    """
+
+    def __init__(self, manifest_path=None):
+        self._path = Path(manifest_path) if manifest_path else (PROJECT_ROOT / "Output_CN" / "generation_manifest.json")
+        self._lock_path = self._path.with_suffix('.json.lock')
+        self._entries = {}
+        self._dirty = False
+        self._load()
+
+    def _acquire_lock(self):
+        """Acquire a simple file lock. Warns if another process holds it."""
+        try:
+            if self._lock_path.exists():
+                lock_age = time.time() - self._lock_path.stat().st_mtime
+                if lock_age < 300:  # Lock younger than 5 minutes
+                    logger.warning(f"Manifest lock exists (age: {lock_age:.0f}s). Another process may be running.")
+                else:
+                    logger.warning(f"Stale manifest lock found (age: {lock_age:.0f}s), removing.")
+            self._lock_path.write_text(str(os.getpid()))
+        except OSError as e:
+            logger.warning(f"Could not acquire manifest lock: {e}")
+
+    def _release_lock(self):
+        """Release the file lock."""
+        try:
+            if self._lock_path.exists():
+                self._lock_path.unlink()
+        except OSError as e:
+            logger.debug(f"Could not release manifest lock: {e}")
+
+    def _load(self):
+        if self._path.exists():
+            try:
+                with open(self._path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                self._entries = data.get("entries", {})
+                logger.info(f"Manifest loaded: {len(self._entries)} entries")
+            except Exception as e:
+                logger.warning(f"Failed to load manifest, starting fresh: {e}")
+                self._entries = {}
+
+    def save(self):
+        """Persist manifest to disk with lock protection."""
+        if not self._dirty:
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._acquire_lock()
+        try:
+            data = {"entries": self._entries}
+            with open(self._path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            self._dirty = False
+        finally:
+            self._release_lock()
+
+    @staticmethod
+    def _text_hash(text):
+        return hashlib.md5(text.encode('utf-8')).hexdigest()[:8]
+
+    def should_generate(self, key, chinese_text, wav_path, lip_path=None):
+        """Check if a file needs (re)generation.
+
+        Returns True if generation is needed:
+        - Text hash changed (translation was updated)
+        - WAV file missing on disk
+        - LIP file missing on disk (if lip_path provided)
+        """
+        entry = self._entries.get(key)
+        text_hash = self._text_hash(chinese_text)
+
+        if not entry:
+            return True
+
+        if entry.get("text_hash") != text_hash:
+            return True
+
+        if not Path(wav_path).exists():
+            return True
+
+        if lip_path and not Path(lip_path).exists():
+            return True
+
+        return False
+
+    def record(self, key, chinese_text, status="success"):
+        """Record a generation result."""
+        self._entries[key] = {
+            "text_hash": self._text_hash(chinese_text),
+            "status": status,
+            "timestamp": time.time(),
+        }
+        self._dirty = True
+
+    def record_failure(self, key, chinese_text):
+        self.record(key, chinese_text, status="failed")
+
+    def mark_generated(self, stem: str, text: str) -> None:
+        """Record that a file has been generated with the given text hash."""
+        text_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()
+        self._entries[stem] = {"hash": text_hash}
+        self._dirty = True
+
+    def stats(self):
+        """Return (total, success, failed) counts."""
+        total = len(self._entries)
+        success = sum(1 for e in self._entries.values() if e.get("status") == "success")
+        failed = total - success
+        return total, success, failed

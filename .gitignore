@@ -1,0 +1,162 @@
+# ================================================
+# ChineseVoiceProject - Git Ignore Configuration
+# ================================================
+
+# -------------------- Python --------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+wheels/
+*.egg-info/
+*.egg
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# -------------------- IDE / Editor --------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.cursor/
+.agent/
+.claude/
+
+# -------------------- Archived (pre-restructure backup) --------------------
+_archived/
+.skill-archive/
+
+# Third-party related software (LazyVoiceFinder etc.) — not redistributable
+_related/
+
+# -------------------- Windows Artifacts --------------------
+nul
+
+# -------------------- Project Data --------------------
+# Input/Output directories (large audio/data files)
+Input/
+Output_CN/
+
+# BG3_MVP - Extracted game files and outputs
+BG3_MVP/Extracted/
+BG3_MVP/Output/generated/
+BG3_MVP/Output/generated_astarion/
+BG3_MVP/Output/mod_wem/
+BG3_MVP/Output/*.csv
+BG3_MVP/Output/*.pak
+BG3_MVP/Output/ChineseVoiceMVP/Data/
+BG3_MVP/Temp/
+# Ignore Output .txt files except README files
+BG3_MVP/Output/*.txt
+!BG3_MVP/Output/README*.txt
+
+# Temporary directories
+Temp_Lip_Output/
+temp_processing/
+
+# Log and temporary files
+*.log
+*.bak
+manual_fix_required.txt
+ussep_missing_text_log.txt
+clean_invalid_files.log
+
+# -------------------- Third-party Tools (Binary) --------------------
+# These are pre-built tools, not source code
+ffmpeg/
+YakitoriAudioConverter/
+Tools/7-Zip/
+Tools/Runalip/
+Tools/LSLib/
+Tools/bg3-modders-multitool/
+Tools/ffmpeg-master-latest-win64-gpl-shared/
+Tools/vgmstream/
+Tools/wavtowemscript/
+Tools/zSound2wem.cmd
+Tools/
+
+# -------------------- index-tts (Submodule/External Repo) --------------------
+# This is an external git repository - manage separately or as submodule
+index-tts/
+index-tts/converted_wma/
+
+# -------------------- wemap (External Resources) --------------------
+# Third-party mod resources and tools
+wemap/
+
+# -------------------- Audio Files --------------------
+*.fuz
+*.xwm
+*.wma
+*.wav
+*.mp3
+*.ogg
+
+# -------------------- Model Files --------------------
+*.pth
+*.pt
+*.onnx
+*.bin
+*.model
+*.safetensors
+
+# -------------------- Archives --------------------
+*.zip
+*.7z
+*.rar
+
+# -------------------- OS Files --------------------
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# -------------------- Lock Files --------------------
+uv.lock
+
+# -------------------- Video Production (moved to E:\VideoMaking) --------------------
+MakeVideo/
+
+# TTS engine environments
+qwen-tts/
+fish-speech/*
+!fish-speech/worker.py
+
+# One-off scripts
+setup_dtdb.bat
+
+# -------------------- Release artifacts --------------------
+Release_Build/
+build.log
+
+# Stray temp dirs from generation runs
+Temp/
+*.tmp
+
+# -------------------- BG3_Chinese Project --------------------
+# Generated output (WAV, WEM, Mod files)
+BG3_Chinese/Output/
+BG3_Chinese/Data/
+BG3_Chinese/Succesfull sample
+BG3_Chinese/DialogTimeline
+BG3_Chinese/DialogTutorial_ANewVoiceInTown
+
+# Temporary working files (Wwise project, temp audio)
+BG3_Chinese/Temp/
+
+# Packed releases (Binary PAK files)
+BG3_Chinese/Releases/
+
+# Extracted/Generated Data (that shouldn't be tracked)
+BG3_Chinese/Data/Voice.pak
+
+web_config.json
+tests/__pycache__/
+

@@ -1,0 +1,51 @@
+Immersive Chinese Voice Project - Web UI Release v3.0
+========================================================================
+
+[发布亮点 / Highlights]
+- 全新 MO2 Web UI 操作界面，直接扫描 MO2 整合并选择 Mod 生成中文语音
+- 内置 VoxCPM2 模型权重 (~9.2 GB)，首次生成无需下载模型
+- 单引擎打包，针对 MO2 玩家优化，无需手动管理 Input/SkyrimVoice
+- 详细操作指引见 WALKTHROUGH.md
+
+[系统要求 / Requirements]
+- Windows 10/11 64-bit
+- NVIDIA 显卡，8 GB+ VRAM (推荐 12 GB+)
+- 系统已安装 Python 3.10/3.11 (用于引导 uv 安装；安装后会创建项目独立环境)
+- 系统已安装 Visual C++ Redistributable (https://aka.ms/vs/17/release/vc_redist.x64.exe)
+- 已安装并配置好 MO2 (Mod Organizer 2)
+- LazyVoiceFinder CSV 导出文件 (从你的 MO2 整合导出)
+
+[安装步骤 / Installation]
+1. 解压本压缩包到任意位置 (建议路径不包含中文)。
+2. 双击 `install_dependencies.bat`。
+3. 选择网络环境：
+   - 输入 "1" → 中国大陆用户 (清华源 + hf-mirror 加速)
+   - 输入 "2" → 国际用户 (官方源)
+4. 选择 TTS 引擎：输入 "4" (VoxCPM2)。
+5. 等待 PyTorch CUDA 下载完成 (约 2 GB)。
+   * VoxCPM2 模型权重已内置，无需另行下载。
+
+[使用步骤 / Usage]
+1. 双击 `run_web_ui.bat`，浏览器自动打开 http://127.0.0.1:5000。
+2. 在配置页填入：
+   - MO2 安装路径 (含 mods\ 与 profiles\ 的目录)
+   - LazyVoiceFinder CSV 导出文件路径
+3. 点击 "Scan MO2"，等待扫描完成。
+4. 在 Mod 列表中勾选要生成中文语音的 Mod。
+5. 检查语音文件列表，按需调整跳过/生成。
+6. 点击 "Start generation"，浏览器实时显示进度。
+7. 完成后输出至 `<MO2_path>\mods\ChineseVoicePack_Auto\`，可在 MO2 中启用。
+
+详细操作清单和故障排查请参阅根目录下的 **WALKTHROUGH.md**。
+
+[暂停与恢复 / Pause & Resume]
+- 生成过程中可随时点击 "Pause" 暂停或关闭浏览器。
+- 重启 `run_web_ui.bat` 时会显示恢复对话框，点击 "Continue" 即可从断点继续。
+
+[注意事项 / Notes]
+- 仅 NVIDIA 显卡支持 GPU 加速。
+- 如出现 "DLL load failed" 错误，请安装 Visual C++ Redistributable 并重启 (详见 README_DLL错误解决方案.txt)。
+- 模型权重通过 HuggingFace cache 本地路径 (voxcpm/hf_cache) 加载；如需重新下载或更新，删除该目录后再次运行 Web UI。
+
+[反馈 / Feedback]
+如遇问题，请截图控制台报错信息及浏览器开发者工具的 Console 日志反馈。

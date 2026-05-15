@@ -1,0 +1,21 @@
+[project]
+name = "chinesevoiceproject"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "openai-whisper>=20250625",
+    "pydub>=0.25.1",
+    "flask>=3.0.0",
+    "flask-socketio>=5.3.6",
+    "gevent>=23.9.1",
+    "gevent-websocket>=0.10.1",
+    "pypinyin>=0.50.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=7.4.0",
+]
