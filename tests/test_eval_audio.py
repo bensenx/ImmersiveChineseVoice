@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from eval_audio import (  # noqa: E402
     char_error_rate, cosine, edit_distance, items_from_comparison,
-    mean_pairwise_cosine, normalize_text, summarize,
+    mean_pairwise_cosine, normalize_text, summarize, syllable_error_rate,
 )
 
 
@@ -69,6 +69,46 @@ def test_edit_distance_basics():
     assert edit_distance("", "abc") == 3
 
 
+def test_edit_distance_works_on_token_lists():
+    """SER scores pinyin syllables, not characters."""
+    assert edit_distance(["bie", "peng"], ["bie", "peng"]) == 0
+    assert edit_distance(["bie", "peng"], ["bie", "pong"]) == 1
+
+
+# -- SER (pronunciation) ---------------------------------------------------
+
+def test_traditional_characters_do_not_count_as_errors():
+    """Whisper emits traditional forms unpredictably. This exact case scored
+    CER 0.40 on audio that was perfectly correct, which nearly led to fp16
+    being blamed for a quality regression it did not cause."""
+    assert syllable_error_rate("别碰那条狗！", "別碰那條狗") == 0.0
+    assert char_error_rate("别碰那条狗！", "別碰那條狗") > 0.3
+
+
+def test_homophone_substitution_is_not_a_pronunciation_error():
+    """The synthesiser said the right sound; which character the ASR chose to
+    write it with is not evidence about the audio."""
+    assert syllable_error_rate("他在那里", "他在哪里") == 0.0
+
+
+def test_wrong_sound_is_a_pronunciation_error():
+    ser = syllable_error_rate("别碰那条狗", "别碰那条猫")
+    assert ser is not None and ser > 0
+
+
+def test_dropped_syllables_are_penalised():
+    assert syllable_error_rate("你好世界", "你好") == pytest.approx(0.5)
+
+
+def test_empty_hypothesis_scores_one():
+    """Silence — the failure that matters most."""
+    assert syllable_error_rate("你好世界", "") == pytest.approx(1.0)
+
+
+def test_ser_of_unscorable_reference_is_none():
+    assert syllable_error_rate("", "随便说点什么") is None
+
+
 # -- cosine / consistency --------------------------------------------------
 
 def test_cosine_of_identical_vectors_is_one():
@@ -112,10 +152,11 @@ def test_consistency_skips_missing_embeddings():
 
 # -- summary ---------------------------------------------------------------
 
-def _item(label, group, cer, emb, sim=None, ratio=None):
+def _item(label, group, cer, emb, sim=None, ratio=None, ser=None):
     return {
         "label": label, "group": group, "_embedding": emb,
-        "metrics": {"cer": cer, "timbre_similarity": sim, "duration_ratio": ratio},
+        "metrics": {"cer": cer, "ser": cer if ser is None else ser,
+                    "timbre_similarity": sim, "duration_ratio": ratio},
     }
 
 
@@ -127,7 +168,8 @@ def test_summary_groups_by_label():
     ])
     assert summary["a"]["n"] == 2
     assert summary["a"]["cer_mean"] == pytest.approx(0.2)
-    assert summary["a"]["cer_max"] == pytest.approx(0.3)
+    assert summary["a"]["ser_mean"] == pytest.approx(0.2)
+    assert summary["a"]["ser_max"] == pytest.approx(0.3)
     assert summary["b"]["cer_mean"] == pytest.approx(0.0)
 
 
@@ -159,7 +201,8 @@ def test_all_metrics_none_yields_none_not_zero():
     """A skipped metric must read as 'not measured', never as a perfect score."""
     summary = summarize([_item("a", "g", None, None)])
     assert summary["a"]["cer_mean"] is None
-    assert summary["a"]["cer_max"] is None
+    assert summary["a"]["ser_mean"] is None
+    assert summary["a"]["ser_max"] is None
     assert summary["a"]["timbre_similarity_mean"] is None
 
 

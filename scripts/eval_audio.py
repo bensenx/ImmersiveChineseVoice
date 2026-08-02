@@ -91,6 +91,25 @@ def char_error_rate(reference: str, hypothesis: str) -> float | None:
     return edit_distance(ref, hyp) / len(ref)
 
 
+def syllable_error_rate(reference: str, hypothesis: str) -> float | None:
+    """Error rate over toneless pinyin syllables — the pronunciation the TTS
+    actually produced.
+
+    Character CER punishes two things that are not synthesis defects: Whisper
+    freely emits traditional characters (別碰那條狗 for 别碰那条狗, scoring
+    CER 0.40 on audio that is perfectly correct), and it picks homophones.
+    Both collapse to the same pinyin. Uses utils.get_pinyin_text, already a
+    dependency for Runalip lip-sync.
+    """
+    from utils import get_pinyin_text
+    ref = get_pinyin_text(reference or "").split()
+    hyp = get_pinyin_text(hypothesis or "").split()
+    if not ref:
+        return None
+    # edit_distance works on any sequence; syllables are the units here.
+    return edit_distance(ref, hyp) / len(ref)
+
+
 class Transcriber:
     """Lazy faster-whisper wrapper — the model loads on first use."""
 
@@ -286,9 +305,11 @@ def evaluate(items: list[dict], *, do_cer=True, do_timbre=True,
                 hyp = transcriber.transcribe(it["generated"])
                 it["metrics"]["transcript"] = hyp.strip()
                 it["metrics"]["cer"] = char_error_rate(it["text"], hyp)
+                it["metrics"]["ser"] = syllable_error_rate(it["text"], hyp)
             except Exception as e:
                 logger.warning("ASR failed for %s: %s", it["generated"], e)
                 it["metrics"]["cer"] = None
+                it["metrics"]["ser"] = None
             if n % 10 == 0:
                 logger.info("  transcribed %d/%d", n, len(items))
 
@@ -342,8 +363,9 @@ def summarize(items: list[dict]) -> dict:
             "n": len(group_items),
             "n_failed": len(group_items) - len(scored),
             "cer_mean": _mean(it["metrics"].get("cer") for it in scored),
-            "cer_max": max((it["metrics"]["cer"] for it in scored
-                            if it["metrics"].get("cer") is not None), default=None),
+            "ser_mean": _mean(it["metrics"].get("ser") for it in scored),
+            "ser_max": max((it["metrics"]["ser"] for it in scored
+                            if it["metrics"].get("ser") is not None), default=None),
             "timbre_similarity_mean": _mean(
                 it["metrics"].get("timbre_similarity") for it in scored),
             "timbre_consistency_mean": _mean(per_group.values()),
@@ -358,18 +380,20 @@ def print_table(summary: dict) -> None:
     def fmt(v, spec="{:.3f}"):
         return spec.format(v) if isinstance(v, (int, float)) else "  -  "
 
-    header = f"{'label':<14}{'n':>4}{'fail':>6}{'CER':>9}{'CERmax':>9}{'sim':>8}{'consist':>9}{'dur':>8}"
+    header = (f"{'label':<18}{'n':>4}{'fail':>6}{'SER':>9}{'SERmax':>9}{'CER':>9}"
+              f"{'sim':>8}{'consist':>9}{'dur':>8}")
     print("\n" + header)
     print("-" * len(header))
     for label, s in sorted(summary.items()):
-        print(f"{label:<14}{s['n']:>4}{s['n_failed']:>6}"
-              f"{fmt(s['cer_mean']):>9}{fmt(s['cer_max']):>9}"
+        print(f"{label:<18}{s['n']:>4}{s['n_failed']:>6}"
+              f"{fmt(s['ser_mean']):>9}{fmt(s['ser_max']):>9}{fmt(s['cer_mean']):>9}"
               f"{fmt(s['timbre_similarity_mean']):>8}"
               f"{fmt(s['timbre_consistency_mean']):>9}"
               f"{fmt(s['duration_ratio_mean']):>8}")
-    print("\nCER: lower is better (0 = perfect).  sim/consist: higher is better "
-          "(cosine, 1 = identical).\ndur: generated / reference length; ~1.0 fits "
-          "the original lip timing.\n")
+    print("\nSER (headline): pinyin syllable error rate — what the voice actually "
+          "pronounced.\nCER: character error rate; inflated whenever the ASR picks "
+          "traditional forms or homophones.\nsim/consist: cosine, higher is better. "
+          "dur: generated / reference length, ~1.0 fits the original lip timing.\n")
 
 
 def main() -> int:

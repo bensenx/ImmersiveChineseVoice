@@ -26,6 +26,24 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 # so the UI could show one engine while another actually ran.
 DEFAULT_ENGINE = "voxcpm"
 
+#: Performance switches, off by default so behaviour is unchanged until a
+#: benchmark says otherwise. Only keys an engine understands reach it.
+#: Measure with scripts/bench_engine.py and check the quality cost with
+#: scripts/eval_audio.py before turning any of these on for users.
+DEFAULT_PERF = {
+    "fp16": False,        # half precision; the project has always run fp32
+    "cuda_kernel": False, # BigVGAN custom kernel — needs ninja + MSVC to build
+    "deepspeed": False,
+}
+
+
+def resolve_perf(perf: dict | None = None) -> dict:
+    """Merge user-supplied performance flags over the defaults."""
+    merged = dict(DEFAULT_PERF)
+    if perf:
+        merged.update({k: v for k, v in perf.items() if k in DEFAULT_PERF})
+    return merged
+
 
 class TTSEngine(ABC):
     """Base class for TTS engines."""
@@ -735,8 +753,13 @@ def read_mock_log(log_path) -> list:
 USER_FACING_ENGINES = ("indextts2", "qwen", "fish", "voxcpm")
 
 
-def create_engine(engine_name: str = DEFAULT_ENGINE, **kwargs) -> TTSEngine:
-    """Factory function to create a TTS engine by name."""
+def create_engine(engine_name: str = DEFAULT_ENGINE, perf: dict | None = None,
+                  **kwargs) -> TTSEngine:
+    """Factory function to create a TTS engine by name.
+
+    `perf` carries the switches from DEFAULT_PERF. Engines that cannot use a
+    given switch ignore it, so callers can pass one dict regardless of engine.
+    """
     engines = {
         "indextts2": IndexTTS2Engine,
         "qwen": QwenTTSEngine,
@@ -748,5 +771,17 @@ def create_engine(engine_name: str = DEFAULT_ENGINE, **kwargs) -> TTSEngine:
     engine_cls = engines.get(engine_name.lower())
     if not engine_cls:
         raise ValueError(f"Unknown engine: {engine_name}. Available: {list(engines.keys())}")
+
+    if perf:
+        flags = resolve_perf(perf)
+        if engine_cls is IndexTTS2Engine:
+            kwargs.setdefault("use_fp16", flags["fp16"])
+            kwargs.setdefault("use_cuda_kernel", flags["cuda_kernel"])
+            kwargs.setdefault("use_deepspeed", flags["deepspeed"])
+        else:
+            enabled = [k for k, v in flags.items() if v]
+            if enabled:
+                logger.info("Engine %r ignores performance flags: %s",
+                            engine_name, ", ".join(enabled))
 
     return engine_cls(**kwargs)

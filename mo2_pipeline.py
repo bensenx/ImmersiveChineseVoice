@@ -332,7 +332,7 @@ import tempfile
 from datetime import datetime
 from typing import Callable
 
-from tts_engine import create_engine, DEFAULT_ENGINE
+from tts_engine import create_engine, resolve_perf, DEFAULT_ENGINE
 from utils import convert_audio_to_wav, run_runalip, GenerationManifest, get_pinyin_text
 from yakitori_pack import process_single_file  # WAV+LIP -> FUZ (per-file)
 
@@ -371,6 +371,21 @@ def _build_runalip_csv_rows(work_list: list[WorkItem]) -> list[dict]:
 MANIFEST_SAVE_INTERVAL = 25
 
 
+def _manifest_params(engine_name: str, perf: dict | None = None) -> dict:
+    """What the manifest records alongside each entry.
+
+    Anything here that changes invalidates existing output. Precision is
+    included because fp16 audio is not the same audio — a run that flips it on
+    must not inherit fp32 results and call them done.
+    """
+    flags = resolve_perf(perf)
+    params = {"engine": engine_name}
+    # Only record switches that are on, so existing entries stay comparable
+    # against a default-off run instead of all being invalidated at once.
+    params.update({k: v for k, v in flags.items() if v})
+    return params
+
+
 def output_fuz_path(output_mod_dir: Path, item: WorkItem) -> Path:
     """Final artifact for a work item — the only thing that survives a run.
 
@@ -391,6 +406,7 @@ def filter_completed(
     output_mod_dir: Path,
     *,
     engine_name: str = DEFAULT_ENGINE,
+    perf: dict | None = None,
 ) -> tuple[list[WorkItem], int]:
     """Split a work list into (still to do, count already done).
 
@@ -400,7 +416,7 @@ def filter_completed(
     nothing ever consulted the manifest.
     """
     manifest = GenerationManifest(manifest_path=Path(output_mod_dir) / "generation_manifest.json")
-    params = {"engine": engine_name}
+    params = _manifest_params(engine_name, perf)
 
     todo: list[WorkItem] = []
     for item in work_list:
@@ -491,6 +507,7 @@ def run_generation(
     should_pause: Callable[[], bool] | None = None,
     *,
     engine_name: str = DEFAULT_ENGINE,
+    perf: dict | None = None,
 ) -> dict:
     """Generate Chinese audio for all items in the work list, pack to FUZ,
     and write into the output mod folder.
@@ -504,7 +521,7 @@ def run_generation(
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
     # Recorded per entry so a later run with a different engine regenerates
     # rather than seeing "same text, output present" and skipping everything.
-    manifest_params = {"engine": engine_name}
+    manifest_params = _manifest_params(engine_name, perf)
 
     # Working dirs: WAV tree mirrors sound/voice/<plugin>/<voice_type>/<stem>.wav
     wav_root = output_mod_dir / "_wav"
@@ -537,7 +554,7 @@ def run_generation(
     # Phase: TTS
     if on_phase_change:
         on_phase_change("generate")
-    engine = create_engine(engine_name)
+    engine = create_engine(engine_name, perf=perf)
     engine.initialize()
 
     generated_items: list[WorkItem] = []

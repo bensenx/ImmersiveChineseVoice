@@ -139,7 +139,8 @@ def api_save_config():
     replace silently wiped that list the first time the user clicked Scan.
     """
     incoming = request.get_json(silent=True) or {}
-    allowed_keys = {"mo2_path", "csv_path", "tts_engine", "language", "installed_engines"}
+    allowed_keys = {"mo2_path", "csv_path", "tts_engine", "language",
+                    "installed_engines", "perf"}
     cfg = _load_config()
     cfg.update({k: v for k, v in incoming.items() if k in allowed_keys})
     _save_config(cfg)
@@ -431,10 +432,12 @@ def on_start_process(data):
     )
 
     engine_name = _resolve_engine()
+    perf = _load_config().get("perf")
 
     # Drop everything that is already generated. Without this the work list is
     # rebuilt in full on every start and the whole mod gets re-synthesised.
-    todo, skipped_existing = filter_completed(work, output_dir, engine_name=engine_name)
+    todo, skipped_existing = filter_completed(work, output_dir,
+                                             engine_name=engine_name, perf=perf)
 
     # On resume, keep the original session's totals so the user sees
     # "3400 / 5000 done", not "0 / 1600 remaining".
@@ -501,6 +504,7 @@ def on_start_process(data):
                 on_phase_change=phase_cb,
                 should_pause=should_pause,
                 engine_name=engine_name,
+                perf=perf,
             )
             if summary["paused"]:
                 session.pause()
