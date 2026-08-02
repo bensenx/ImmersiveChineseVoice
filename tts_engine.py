@@ -1,19 +1,30 @@
 """
 TTS Engine abstraction layer.
-Supports IndexTTS2, Qwen3-TTS, and Fish Speech S2 via subprocess workers.
+Supports IndexTTS2, Qwen3-TTS, Fish Speech S2 and VoxCPM2 via subprocess workers,
+plus a dependency-free MockEngine used by the test harness.
 """
+import array
+import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
 import logging
 import threading
+import time
+import wave
 from abc import ABC, abstractmethod
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# Single source of truth for the default engine. Previously create_engine()
+# defaulted to "indextts2" while mo2_pipeline/web_ui defaulted to "voxcpm",
+# so the UI could show one engine while another actually ran.
+DEFAULT_ENGINE = "voxcpm"
 
 
 class TTSEngine(ABC):
@@ -594,13 +605,144 @@ class VoxCPMEngine(TTSEngine):
             pass
 
 
-def create_engine(engine_name: str = "indextts2", **kwargs) -> TTSEngine:
+class MockEngine(TTSEngine):
+    """Dependency-free fake engine for tests and `tools/smoke.py`.
+
+    Writes a valid mono 16-bit WAV instantly instead of running a model, so the
+    whole pipeline (generate -> LIP -> pack -> deploy) can be exercised in
+    milliseconds without a GPU.
+
+    Every generate() call is appended to a JSONL log. That log is the primary
+    assertion surface for the resume tests: after a completed run, a second run
+    must append *zero* new lines. Because it is written per-call it also
+    survives the simulated crashes used by the crash-recovery tests.
+
+    Environment overrides (so subprocess-based runs can be steered too):
+      CVP_MOCK_LOG        path to the JSONL call log
+      CVP_MOCK_CRASH_AT   raise RuntimeError on the Nth call (1-based)
+      CVP_MOCK_FAIL_RATE  fraction of calls that return False, chosen
+                          deterministically from the output filename so runs
+                          are reproducible
+    """
+
+    CHAR_SECONDS = 0.24  # matches generate_voice.calculate_dynamic_speed
+    SAMPLE_RATE = 22050
+
+    def __init__(self, log_path=None, crash_at=None, fail_rate=None, **kwargs):
+        env_log = os.environ.get("CVP_MOCK_LOG")
+        self._log_path = Path(log_path) if log_path else (Path(env_log) if env_log else None)
+
+        if crash_at is None:
+            crash_at = os.environ.get("CVP_MOCK_CRASH_AT")
+        self._crash_at = int(crash_at) if crash_at else None
+
+        if fail_rate is None:
+            fail_rate = os.environ.get("CVP_MOCK_FAIL_RATE")
+        self._fail_rate = float(fail_rate) if fail_rate else 0.0
+
+        self._initialized = False
+        self.call_count = 0
+
+    def initialize(self) -> None:
+        self._initialized = True
+
+    def is_initialized(self) -> bool:
+        return self._initialized
+
+    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None, **kwargs) -> bool:
+        if not self._initialized:
+            raise RuntimeError("Model not initialized. Call initialize() first.")
+
+        self.call_count += 1
+        self._append_log({
+            "call": self.call_count,
+            "stem": Path(output_path).stem,
+            "text": text,
+            "reference_audio": str(reference_audio),
+            "ref_text": ref_text,
+            "speed": speed,
+            "extra": {k: str(v) for k, v in kwargs.items()},
+            "timestamp": time.time(),
+        })
+
+        if self._crash_at is not None and self.call_count >= self._crash_at:
+            raise RuntimeError(
+                f"MockEngine simulated crash on call {self.call_count} (CVP_MOCK_CRASH_AT)"
+            )
+
+        if self._fail_rate > 0 and self._bucket(output_path) < self._fail_rate:
+            logger.warning("MockEngine simulated failure for %s", output_path)
+            return False
+
+        self._write_wav(output_path, text, reference_audio, speed)
+        return True
+
+    # -- helpers ---------------------------------------------------------
+
+    @staticmethod
+    def _bucket(key) -> float:
+        """Stable [0, 1) value derived from a string — reproducible across runs."""
+        digest = hashlib.md5(str(key).encode("utf-8")).hexdigest()[:8]
+        return int(digest, 16) / 0xFFFFFFFF
+
+    def _append_log(self, entry: dict) -> None:
+        if not self._log_path:
+            return
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as e:
+            logger.warning("MockEngine could not write call log: %s", e)
+
+    def _write_wav(self, output_path, text, reference_audio, speed) -> None:
+        duration = max(0.5, len(text) * self.CHAR_SECONDS / max(speed, 0.01))
+        n_frames = int(duration * self.SAMPLE_RATE)
+        # Pitch derived from the reference so different speakers are audibly
+        # distinct when a human does spot-check a smoke run.
+        freq = 180 + self._bucket(reference_audio) * 220
+
+        samples = array.array("h")
+        step = 2 * math.pi * freq / self.SAMPLE_RATE
+        for i in range(n_frames):
+            samples.append(int(12000 * math.sin(step * i)))
+
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(output_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.SAMPLE_RATE)
+            wf.writeframes(samples.tobytes())
+
+
+def read_mock_log(log_path) -> list:
+    """Read a MockEngine JSONL call log. Missing file -> empty list."""
+    path = Path(log_path)
+    if not path.exists():
+        return []
+    entries = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                entries.append(json.loads(line))
+    return entries
+
+
+# Engines offered to end users. MockEngine is deliberately excluded — it is
+# registered in create_engine() but never advertised in the Web UI dropdown.
+USER_FACING_ENGINES = ("indextts2", "qwen", "fish", "voxcpm")
+
+
+def create_engine(engine_name: str = DEFAULT_ENGINE, **kwargs) -> TTSEngine:
     """Factory function to create a TTS engine by name."""
     engines = {
         "indextts2": IndexTTS2Engine,
         "qwen": QwenTTSEngine,
         "fish": FishSpeechEngine,
         "voxcpm": VoxCPMEngine,
+        "mock": MockEngine,
     }
 
     engine_cls = engines.get(engine_name.lower())

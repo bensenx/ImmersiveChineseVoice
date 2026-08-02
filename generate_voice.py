@@ -14,7 +14,7 @@ from utils import (
     build_file_index, match_source_file, run_runalip,
     ProgressTracker, GenerationManifest,
 )
-from tts_engine import create_engine
+from tts_engine import create_engine, DEFAULT_ENGINE
 
 # ================= Configuration =================
 
@@ -128,12 +128,15 @@ def _load_english_lookup(english_csv_path):
     return lookup
 
 
-def main(engine_name="indextts2", speed_match=False, english_csv=None):
+def main(engine_name=DEFAULT_ENGINE, speed_match=False, english_csv=None):
     OUTPUT_DIR.mkdir(exist_ok=True)
     TEMP_DIR.mkdir(exist_ok=True)
 
     # 1. Load manifest for incremental generation
     manifest = GenerationManifest()
+    # Recorded alongside each entry so that switching engines re-generates
+    # instead of silently reusing the previous engine's output.
+    manifest_params = {"engine": engine_name}
 
     # Load English ref_text lookup (for Qwen voice cloning quality)
     english_lookup = {}
@@ -214,10 +217,11 @@ def main(engine_name="indextts2", speed_match=False, english_csv=None):
         target_lip_path = target_folder / Path(file_name_raw).with_suffix('.lip').name
 
         # Manifest key: Plugin/VoiceType/filename
-        manifest_key = f"{csv_plugin}/{csv_voice_type}/{stem_name}"
+        manifest_key = GenerationManifest.make_key(csv_plugin, csv_voice_type, stem_name)
 
-        # Check manifest — skip if already generated with same text
-        if not manifest.should_generate(manifest_key, chinese_text, target_wav_path, target_lip_path):
+        # Check manifest — skip if already generated with same text and params
+        if not manifest.should_generate(manifest_key, chinese_text, target_wav_path,
+                                        target_lip_path, params=manifest_params):
             manifest_skip_count += 1
             continue
 
@@ -289,7 +293,7 @@ def main(engine_name="indextts2", speed_match=False, english_csv=None):
             ref_audio_path, conversion_ok = producer.get_next(timeout=120)
 
             if not conversion_ok:
-                manifest.record_failure(manifest_key, chinese_text)
+                manifest.record_failure(manifest_key, chinese_text, params=manifest_params)
                 progress.advance()
                 continue
 
@@ -331,12 +335,12 @@ def main(engine_name="indextts2", speed_match=False, english_csv=None):
                 "Dialogue 2": pinyin_text,
             })
 
-            manifest.record(manifest_key, chinese_text)
+            manifest.record(manifest_key, chinese_text, params=manifest_params)
             success_count += 1
 
         except Exception as e:
             logger.error(f"Processing failed {file_name_raw}: {e}")
-            manifest.record_failure(task['manifest_key'], chinese_text)
+            manifest.record_failure(task['manifest_key'], chinese_text, params=manifest_params)
 
         progress.advance()
 

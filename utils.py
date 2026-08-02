@@ -319,19 +319,37 @@ class ProgressTracker:
 class GenerationManifest:
     """Tracks which files have been generated, enabling incremental re-runs.
 
-    Stores a hash of the Chinese text for each entry. On re-run, only
-    regenerates files where the text has changed or the output is missing.
+    Stores a hash of the Chinese text plus the parameters used to produce each
+    file. On re-run, only regenerates entries whose text changed, whose
+    generation parameters changed (engine, reference mode, ...), or whose
+    output is missing.
 
     Manifest file: Output_CN/generation_manifest.json
     Uses a lockfile to prevent concurrent corruption.
+
+    Key format is ``plugin/voice_type/stem`` (lowercased) — build one with
+    :meth:`make_key`. An older Web-UI-only code path wrote bare stems with a
+    different hash algorithm; those entries are still honoured on read (see
+    :meth:`_legacy_lookup`) so upgrading does not force a full regeneration.
     """
 
     def __init__(self, manifest_path=None):
         self._path = Path(manifest_path) if manifest_path else (PROJECT_ROOT / "Output_CN" / "generation_manifest.json")
         self._lock_path = self._path.with_suffix('.json.lock')
         self._entries = {}
+        self._legacy_by_stem = {}
         self._dirty = False
         self._load()
+
+    @staticmethod
+    def make_key(plugin, voice_type, stem):
+        """Build the canonical manifest key for a voice file.
+
+        Both the CLI path (generate_voice.py) and the Web UI path
+        (mo2_pipeline.py) must use this, otherwise they write entries the other
+        cannot find and each one re-generates the other's work.
+        """
+        return f"{plugin}/{voice_type}/{Path(stem).stem}".lower()
 
     def _acquire_lock(self):
         """Acquire a simple file lock. Warns if another process holds it."""
@@ -364,6 +382,17 @@ class GenerationManifest:
             except Exception as e:
                 logger.warning(f"Failed to load manifest, starting fresh: {e}")
                 self._entries = {}
+        self._reindex_legacy()
+
+    def _reindex_legacy(self):
+        """Index pre-upgrade entries, which were keyed by bare stem.
+
+        Canonical keys always contain '/', bare stems never do, so the two
+        formats can coexist in one file without ambiguity.
+        """
+        self._legacy_by_stem = {
+            k.lower(): v for k, v in self._entries.items() if "/" not in k
+        }
 
     def save(self):
         """Persist manifest to disk with lock protection."""
@@ -383,24 +412,73 @@ class GenerationManifest:
     def _text_hash(text):
         return hashlib.md5(text.encode('utf-8')).hexdigest()[:8]
 
-    def should_generate(self, key, chinese_text, wav_path, lip_path=None):
+    @staticmethod
+    def _legacy_text_hash(text):
+        """Hash used by the removed mark_generated() — read-only compatibility."""
+        return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _normalize_params(params):
+        """Canonicalize a generation-parameter dict for comparison.
+
+        Floats are rounded so that 0.8 and 0.8000000001 don't look like a
+        parameter change and trigger a pointless full regeneration.
+        """
+        if not params:
+            return None
+        return {
+            str(k): (round(v, 3) if isinstance(v, float) else v)
+            for k, v in sorted(params.items())
+        }
+
+    def _legacy_lookup(self, key, chinese_text):
+        """Find a pre-upgrade entry for `key`, if its text still matches.
+
+        Old entries carry no parameter info, so they are trusted as-is rather
+        than being invalidated — otherwise every existing user would face a
+        full regeneration on upgrade, which is the exact problem this whole
+        change set exists to fix.
+        """
+        stem = key.rsplit("/", 1)[-1]
+        entry = self._legacy_by_stem.get(stem)
+        if not entry:
+            return None
+        if entry.get("hash") != self._legacy_text_hash(chinese_text):
+            return None
+        return entry
+
+    def should_generate(self, key, chinese_text, output_path, lip_path=None, params=None):
         """Check if a file needs (re)generation.
 
         Returns True if generation is needed:
+        - No manifest entry (in either the current or the legacy format)
         - Text hash changed (translation was updated)
-        - WAV file missing on disk
+        - Generation parameters changed (engine, reference mode, ...)
+        - Output file missing on disk
         - LIP file missing on disk (if lip_path provided)
+
+        `output_path` is whatever artifact proves the work survived: the WAV
+        for the CLI pipeline, the FUZ for the Web UI pipeline (which deletes
+        its WAV working tree when it finishes).
         """
         entry = self._entries.get(key)
-        text_hash = self._text_hash(chinese_text)
 
-        if not entry:
-            return True
+        if entry is not None:
+            if entry.get("text_hash") != self._text_hash(chinese_text):
+                return True
+            # Both sides must be known for a parameter mismatch to count.
+            # A caller that passes no params is saying "don't care", and an
+            # entry with no params predates parameter tracking — neither is
+            # grounds for regenerating work that is already on disk.
+            recorded = entry.get("params")
+            wanted = self._normalize_params(params)
+            if recorded is not None and wanted is not None and recorded != wanted:
+                return True
+        else:
+            if self._legacy_lookup(key, chinese_text) is None:
+                return True
 
-        if entry.get("text_hash") != text_hash:
-            return True
-
-        if not Path(wav_path).exists():
+        if not Path(output_path).exists():
             return True
 
         if lip_path and not Path(lip_path).exists():
@@ -408,23 +486,29 @@ class GenerationManifest:
 
         return False
 
-    def record(self, key, chinese_text, status="success"):
+    def record(self, key, chinese_text, status="success", params=None):
         """Record a generation result."""
         self._entries[key] = {
             "text_hash": self._text_hash(chinese_text),
             "status": status,
+            "params": self._normalize_params(params),
             "timestamp": time.time(),
         }
         self._dirty = True
 
-    def record_failure(self, key, chinese_text):
-        self.record(key, chinese_text, status="failed")
+    def record_failure(self, key, chinese_text, params=None):
+        self.record(key, chinese_text, status="failed", params=params)
 
-    def mark_generated(self, stem: str, text: str) -> None:
-        """Record that a file has been generated with the given text hash."""
-        text_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()
-        self._entries[stem] = {"hash": text_hash}
-        self._dirty = True
+    def forget(self, key):
+        """Drop an entry so the next run re-evaluates it from scratch."""
+        removed = self._entries.pop(key, None) is not None
+        stem = key.rsplit("/", 1)[-1]
+        if self._entries.pop(stem, None) is not None:
+            removed = True
+        if removed:
+            self._reindex_legacy()
+            self._dirty = True
+        return removed
 
     def stats(self):
         """Return (total, success, failed) counts."""

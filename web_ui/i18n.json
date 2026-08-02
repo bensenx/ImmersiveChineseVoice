@@ -91,6 +91,7 @@
     "step4.legend.deploy": "部署：把生成结果安装为 MO2 模组 ChineseVoicePack_Auto。",
 
     "phase.prepare": "正在准备工作列表…",
+    "phase.recover": "正在回收上次未完成的文件…",
     "phase.generate": "正在生成语音…",
     "phase.lip": "正在创建 LIP 文件…",
     "phase.pack": "正在打包 FUZ 文件…",
@@ -236,6 +237,7 @@
     "step4.legend.deploy": "Deploy: install the result as the MO2 mod ChineseVoicePack_Auto.",
 
     "phase.prepare": "Preparing work list...",
+    "phase.recover": "Recovering files from the previous run...",
     "phase.generate": "Generating voices...",
     "phase.lip": "Creating LIP files...",
     "phase.pack": "Packing FUZ files...",

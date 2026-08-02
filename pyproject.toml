@@ -19,3 +19,14 @@ dependencies = [
 dev = [
     "pytest>=7.4.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# gpu/external tests need a loaded TTS model or the Windows binaries
+# (Runalip, xWMAEncode, BmlFuzEncode); keep the default run fast and hermetic.
+addopts = "-m 'not gpu and not external'"
+markers = [
+    "gpu: requires a real TTS engine and a CUDA device",
+    "external: requires the external Windows tools (Runalip / FUZ chain)",
+    "slow: takes more than a few seconds",
+]

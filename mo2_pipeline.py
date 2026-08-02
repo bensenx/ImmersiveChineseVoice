@@ -332,7 +332,7 @@ import tempfile
 from datetime import datetime
 from typing import Callable
 
-from tts_engine import create_engine
+from tts_engine import create_engine, DEFAULT_ENGINE
 from utils import convert_audio_to_wav, run_runalip, GenerationManifest, get_pinyin_text
 from yakitori_pack import process_single_file  # WAV+LIP -> FUZ (per-file)
 
@@ -365,6 +365,124 @@ def _build_runalip_csv_rows(work_list: list[WorkItem]) -> list[dict]:
     ]
 
 
+#: How often the manifest is flushed during the TTS loop. The loop can run for
+#: hours; saving only at the end meant a kill -9 threw away the whole run and
+#: the next start re-generated everything.
+MANIFEST_SAVE_INTERVAL = 25
+
+
+def output_fuz_path(output_mod_dir: Path, item: WorkItem) -> Path:
+    """Final artifact for a work item — the only thing that survives a run.
+
+    The `_wav` working tree is deleted when a run completes, so "is this file
+    already done?" must be answered by the FUZ, never by the WAV.
+    """
+    return (Path(output_mod_dir) / "sound" / "voice" / item.plugin
+            / item.voice_type / f"{item.stem}.fuz")
+
+
+def working_wav_path(output_mod_dir: Path, item: WorkItem) -> Path:
+    return (Path(output_mod_dir) / "_wav" / "sound" / "voice" / item.plugin
+            / item.voice_type / f"{item.stem}.wav")
+
+
+def filter_completed(
+    work_list: list[WorkItem],
+    output_mod_dir: Path,
+    *,
+    engine_name: str = DEFAULT_ENGINE,
+) -> tuple[list[WorkItem], int]:
+    """Split a work list into (still to do, count already done).
+
+    Call this before building SessionState/ProgressTracker so the totals and
+    ETA reflect the real remaining work. Without it the Web UI regenerated
+    every file on every restart — the work list was rebuilt from scratch and
+    nothing ever consulted the manifest.
+    """
+    manifest = GenerationManifest(manifest_path=Path(output_mod_dir) / "generation_manifest.json")
+    params = {"engine": engine_name}
+
+    todo: list[WorkItem] = []
+    for item in work_list:
+        key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
+        if manifest.should_generate(key, item.chinese_text,
+                                    output_fuz_path(output_mod_dir, item), params=params):
+            todo.append(item)
+
+    return todo, len(work_list) - len(todo)
+
+
+def _lip_and_pack(
+    items: list[WorkItem],
+    voice_wav_root: Path,
+    output_mod_dir: Path,
+    on_phase_change: Callable[[str], None] | None = None,
+) -> list[WorkItem]:
+    """Run Runalip over `items`, pack WAV+LIP to FUZ, return those that landed."""
+    if not items:
+        return []
+
+    if on_phase_change:
+        on_phase_change("lip")
+
+    # Group by (plugin, voice_type) to build per-directory Runalip CSV batches.
+    groups: dict[tuple[str, str], list[WorkItem]] = {}
+    for it in items:
+        groups.setdefault((it.plugin, it.voice_type), []).append(it)
+
+    for (plugin, vt), group in groups.items():
+        # Runalip resolves files as <src_voice_root>/<csv.Plugin>/<csv.VoiceType>/<csv.FileName>,
+        # so src_voice_root must be the sound/voice root — NOT the plugin sub-folder.
+        # Passing the plugin sub-folder leads to a duplicated path like
+        # ".../voice/Follower Onean.esp/Follower Onean.esp/..." which Runalip cannot find.
+        # Use a sanitized label since plugin names may contain spaces/dots.
+        safe_label = f"{plugin}_{vt}".replace(" ", "_").replace(".", "_")
+        run_runalip(
+            csv_rows=_build_runalip_csv_rows(group),
+            src_voice_root=str(voice_wav_root),
+            label=safe_label,
+        )
+
+    if on_phase_change:
+        on_phase_change("pack")
+
+    packed: list[WorkItem] = []
+    for it in items:
+        wav_path = voice_wav_root / it.plugin / it.voice_type / f"{it.stem}.wav"
+        lip_path = wav_path.with_suffix(".lip")
+        output_fuz = output_fuz_path(output_mod_dir, it)
+        output_fuz.parent.mkdir(parents=True, exist_ok=True)
+        process_single_file(wav_path=wav_path, output_path=output_fuz,
+                            lip_path=lip_path, mode="fuz")
+        if output_fuz.exists():
+            packed.append(it)
+    return packed
+
+
+def _recover_orphan_wavs(
+    work_list: list[WorkItem],
+    voice_wav_root: Path,
+    output_mod_dir: Path,
+) -> list[WorkItem]:
+    """Find WAVs from a previous killed run that never got packed, and pack them.
+
+    A run that dies between TTS and packing leaves finished audio in `_wav`
+    with no FUZ beside it. Without this, that GPU time is thrown away and the
+    file is synthesised from scratch on the next start.
+    """
+    orphans = [
+        it for it in work_list
+        if (voice_wav_root / it.plugin / it.voice_type / f"{it.stem}.wav").exists()
+        and not output_fuz_path(output_mod_dir, it).exists()
+    ]
+    if not orphans:
+        return []
+    logger.info(f"Recovering {len(orphans)} unpacked WAV(s) from a previous run")
+    # A truncated WAV (killed mid-write) will fail to pack; those simply don't
+    # come back in `packed` and get regenerated normally.
+    return _lip_and_pack(orphans, voice_wav_root, output_mod_dir)
+
+
 def run_generation(
     work_list: list[WorkItem],
     output_mod_dir: Path,
@@ -372,22 +490,49 @@ def run_generation(
     on_phase_change: Callable[[str], None] | None = None,
     should_pause: Callable[[], bool] | None = None,
     *,
-    engine_name: str = "voxcpm",
+    engine_name: str = DEFAULT_ENGINE,
 ) -> dict:
     """Generate Chinese audio for all items in the work list, pack to FUZ,
     and write into the output mod folder.
 
-    Returns a summary dict with counts: {generated, skipped_error, paused}.
+    Returns a summary dict with counts:
+    {generated, skipped_error, skipped_existing, recovered, paused}.
     """
     output_mod_dir = Path(output_mod_dir)
     output_mod_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
+    # Recorded per entry so a later run with a different engine regenerates
+    # rather than seeing "same text, output present" and skipping everything.
+    manifest_params = {"engine": engine_name}
 
     # Working dirs: WAV tree mirrors sound/voice/<plugin>/<voice_type>/<stem>.wav
     wav_root = output_mod_dir / "_wav"
     wav_root.mkdir(exist_ok=True)
     voice_wav_root = wav_root / "sound" / "voice"
+
+    source_map: dict[str, str] = load_source_map(output_mod_dir)
+
+    def flush() -> None:
+        manifest.save()
+        save_source_map(output_mod_dir, source_map)
+
+    def mark_done(item: WorkItem) -> None:
+        manifest.record(
+            GenerationManifest.make_key(item.plugin, item.voice_type, item.stem),
+            item.chinese_text,
+            params=manifest_params,
+        )
+        source_map[item.stem] = str(item.source_path)
+
+    # Phase: recover — salvage audio a previous killed run already paid for.
+    if on_phase_change:
+        on_phase_change("recover")
+    recovered = _recover_orphan_wavs(work_list, voice_wav_root, output_mod_dir)
+    for item in recovered:
+        mark_done(item)
+    if recovered:
+        flush()
 
     # Phase: TTS
     if on_phase_change:
@@ -397,79 +542,64 @@ def run_generation(
 
     generated_items: list[WorkItem] = []
     skipped_error = 0
-    source_map: dict[str, str] = load_source_map(output_mod_dir)
+    skipped_existing = 0
 
-    for item in work_list:
-        if should_pause and should_pause():
-            logger.info("Pause requested — stopping generation loop")
-            break
+    try:
+        for item in work_list:
+            if should_pause and should_pause():
+                logger.info("Pause requested — stopping generation loop")
+                break
 
-        with tempfile.TemporaryDirectory() as tmp:
-            ref_wav = Path(tmp) / f"{item.stem}_ref.wav"
-            if not convert_audio_to_wav(item.source_path, ref_wav):
-                logger.warning(f"Failed to decode reference audio: {item.source_path}")
-                skipped_error += 1
+            # Defensive: callers are expected to have run filter_completed(),
+            # but CLI entry points call run_generation() directly, and the
+            # recovery pass above may have just completed some of these.
+            key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
+            if not manifest.should_generate(key, item.chinese_text,
+                                            output_fuz_path(output_mod_dir, item),
+                                            params=manifest_params):
+                skipped_existing += 1
                 continue
 
-            out_wav = voice_wav_root / item.plugin / item.voice_type / f"{item.stem}.wav"
-            out_wav.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                ref_wav = Path(tmp) / f"{item.stem}_ref.wav"
+                if not convert_audio_to_wav(item.source_path, ref_wav):
+                    logger.warning(f"Failed to decode reference audio: {item.source_path}")
+                    skipped_error += 1
+                    continue
 
-            ok = engine.generate(
-                reference_audio=str(ref_wav),
-                text=item.chinese_text,
-                output_path=str(out_wav),
-                speed=1.0,
-                ref_text=None,
-            )
-            if not ok:
-                logger.warning(f"TTS failed for {item.stem}")
-                skipped_error += 1
-                continue
+                out_wav = voice_wav_root / item.plugin / item.voice_type / f"{item.stem}.wav"
+                out_wav.parent.mkdir(parents=True, exist_ok=True)
 
-        manifest.mark_generated(item.stem, item.chinese_text)
-        source_map[item.stem] = str(item.source_path)
-        generated_items.append(item)
+                ok = engine.generate(
+                    reference_audio=str(ref_wav),
+                    text=item.chinese_text,
+                    output_path=str(out_wav),
+                    speed=1.0,
+                    ref_text=None,
+                )
+                if not ok:
+                    logger.warning(f"TTS failed for {item.stem}")
+                    skipped_error += 1
+                    continue
 
-        if on_progress:
-            on_progress(item.stem, item.voice_type, item.plugin)
+            mark_done(item)
+            generated_items.append(item)
 
-    manifest.save()
-    save_source_map(output_mod_dir, source_map)
+            # Flush periodically so a crash costs at most this many files
+            # rather than the entire run.
+            if len(generated_items) % MANIFEST_SAVE_INTERVAL == 0:
+                flush()
+
+            if on_progress:
+                on_progress(item.stem, item.voice_type, item.plugin)
+    finally:
+        # Even on an unhandled engine error, keep what was already produced.
+        flush()
 
     paused = bool(should_pause and should_pause())
 
-    # Phase: LIP — run Runalip per plugin/voice_type directory
-    if on_phase_change:
-        on_phase_change("lip")
-    # Group the generated items by (plugin, voice_type) to build per-dir CSV batches
-    groups: dict[tuple[str, str], list[WorkItem]] = {}
-    for it in generated_items:
-        groups.setdefault((it.plugin, it.voice_type), []).append(it)
-
-    for (plugin, vt), items in groups.items():
-        # Runalip resolves files as <src_voice_root>/<csv.Plugin>/<csv.VoiceType>/<csv.FileName>,
-        # so src_voice_root must be the sound/voice root — NOT the plugin sub-folder.
-        # Passing the plugin sub-folder leads to a duplicated path like
-        # ".../voice/Follower Onean.esp/Follower Onean.esp/..." which Runalip cannot find.
-        # Use a sanitized label since plugin names may contain spaces/dots.
-        safe_label = f"{plugin}_{vt}".replace(" ", "_").replace(".", "_")
-        run_runalip(
-            csv_rows=_build_runalip_csv_rows(items),
-            src_voice_root=str(voice_wav_root),
-            label=safe_label,
-        )
-
-    # Phase: Pack — WAV + LIP -> FUZ per file via yakitori_pack.process_single_file
-    if on_phase_change:
-        on_phase_change("pack")
-    final_voice_root = output_mod_dir / "sound" / "voice"
-    final_voice_root.mkdir(parents=True, exist_ok=True)
-    for it in generated_items:
-        wav_path = voice_wav_root / it.plugin / it.voice_type / f"{it.stem}.wav"
-        lip_path = wav_path.with_suffix(".lip")
-        output_fuz = final_voice_root / it.plugin / it.voice_type / f"{it.stem}.fuz"
-        output_fuz.parent.mkdir(parents=True, exist_ok=True)
-        process_single_file(wav_path=wav_path, output_path=output_fuz, lip_path=lip_path, mode="fuz")
+    # Phase: LIP + Pack
+    _lip_and_pack(generated_items, voice_wav_root, output_mod_dir, on_phase_change)
 
     # Phase: deploy
     if on_phase_change:
@@ -480,11 +610,16 @@ def run_generation(
         encoding="utf-8",
     )
 
-    shutil.rmtree(wav_root, ignore_errors=True)
+    # Keep the working tree when paused — resume packs it via the recovery
+    # pass instead of re-running TTS on audio that already exists.
+    if not paused:
+        shutil.rmtree(wav_root, ignore_errors=True)
 
     return {
         "generated": len(generated_items),
         "skipped_error": skipped_error,
+        "skipped_existing": skipped_existing,
+        "recovered": len(recovered),
         "paused": paused,
     }
 
@@ -497,7 +632,7 @@ def run_generation(
 _cached_engine_by_name: dict[str, object] = {}
 
 
-def _get_engine(engine_name: str = "voxcpm"):
+def _get_engine(engine_name: str = DEFAULT_ENGINE):
     """Lazy-load a TTS engine by name and keep it alive in process."""
     eng = _cached_engine_by_name.get(engine_name)
     if eng is None:
@@ -516,7 +651,7 @@ def regenerate_single_file(
     source_path: Path,
     new_text: str,
     output_mod_dir: Path,
-    engine_name: str = "voxcpm",
+    engine_name: str = DEFAULT_ENGINE,
 ) -> Path:
     """Regenerate one voice file with user-edited Chinese text.
 
@@ -592,7 +727,11 @@ def regenerate_single_file(
     # Persist override + bump manifest hash so a future full run skips it
     save_text_override(output_mod_dir, stem, new_text)
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
-    manifest.mark_generated(stem, new_text)
+    manifest.record(
+        GenerationManifest.make_key(plugin, voice_type, stem),
+        new_text,
+        params={"engine": engine_name},
+    )
     manifest.save()
 
     return final_fuz
@@ -625,9 +764,7 @@ def delete_generated_voice(
 
     # Drop from manifest so next full run re-evaluates this stem cleanly.
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
-    if stem in getattr(manifest, "_entries", {}):
-        del manifest._entries[stem]
-        manifest._dirty = True
+    if manifest.forget(GenerationManifest.make_key(plugin, voice_type, stem)):
         manifest.save()
 
     remove_text_override(output_mod_dir, stem)
