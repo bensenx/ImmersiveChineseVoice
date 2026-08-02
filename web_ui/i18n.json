@@ -92,6 +92,7 @@
 
     "phase.prepare": "正在准备工作列表…",
     "phase.recover": "正在回收上次未完成的文件…",
+    "step4.plan_line": "[计划] 引擎 {engine}：本次生成 {todo} 个，跳过已生成 {skipped} 个，总计 {total} 个",
     "phase.generate": "正在生成语音…",
     "phase.lip": "正在创建 LIP 文件…",
     "phase.pack": "正在打包 FUZ 文件…",
@@ -100,6 +101,8 @@
     "step5.title": "步骤 5 — 完成",
     "step5.summary": "已生成 <strong>{generated}</strong> 个文件，因错误跳过 <strong>{skippedError}</strong> 个。",
     "step5.output": "输出目录：<code>{outputDir}</code>",
+    "step5.skipped_existing": "另有 <strong>{n}</strong> 个文件此前已生成，本次直接跳过（未重复生成、未覆盖）。",
+    "step5.recovered": "已回收上次中断时未打包的 <strong>{n}</strong> 个文件，无需重新生成。",
     "step5.activation.title": "在 MO2 中启用中文语音：",
     "step5.activation.step1": "打开 Mod Organizer 2。",
     "step5.activation.step2": "按 F5 刷新模组列表。",
@@ -238,6 +241,7 @@
 
     "phase.prepare": "Preparing work list...",
     "phase.recover": "Recovering files from the previous run...",
+    "step4.plan_line": "[plan] engine {engine}: generating {todo}, skipping {skipped} already done, {total} total",
     "phase.generate": "Generating voices...",
     "phase.lip": "Creating LIP files...",
     "phase.pack": "Packing FUZ files...",
@@ -246,6 +250,8 @@
     "step5.title": "Step 5 — Complete",
     "step5.summary": "<strong>{generated}</strong> files generated, <strong>{skippedError}</strong> skipped due to errors.",
     "step5.output": "Output: <code>{outputDir}</code>",
+    "step5.skipped_existing": "<strong>{n}</strong> more files were already generated and were skipped (not regenerated, not overwritten).",
+    "step5.recovered": "Recovered <strong>{n}</strong> files left unpacked by the previous run — no regeneration needed.",
     "step5.activation.title": "Activate the Chinese voices in MO2:",
     "step5.activation.step1": "Open Mod Organizer 2.",
     "step5.activation.step2": "Press F5 to refresh the mod list.",

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 
 from flask import Flask, send_from_directory, jsonify, request, send_file, abort
@@ -10,6 +11,7 @@ from flask_socketio import SocketIO
 from mo2_integration.mo2_config import MO2Config, MO2ConfigError
 from mo2_integration.mod_scanner import scan_mod_folder
 from mo2_pipeline import get_coverage_index_cached, get_scan_all_mods_cached
+from tts_engine import DEFAULT_ENGINE, USER_FACING_ENGINES
 from utils import convert_audio_to_wav
 
 logger = logging.getLogger(__name__)
@@ -38,7 +40,84 @@ def _load_config() -> dict:
 
 
 def _save_config(cfg: dict) -> None:
-    WEB_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    WEB_CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _hf_model_present(engine_cache: Path, repo_dir_name: str) -> bool:
+    """Is a HuggingFace model present in any cache this engine might use?
+
+    Weights live under ``<cache>/hub/models--<org>--<name>/snapshots/<rev>/``.
+    Two locations are checked because both occur in practice: tts_engine.py
+    pins HF_HOME per engine, but installs predating that pinning left their
+    weights in the default user cache. A model in either place means the engine
+    can run, so treating only one as valid would mark working engines broken.
+    """
+    candidates = [engine_cache]
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        candidates.append(Path(hf_home))
+    candidates.append(Path.home() / ".cache" / "huggingface")
+
+    for cache in candidates:
+        for hub in (cache / "hub", cache):
+            snapshots = hub / repo_dir_name / "snapshots"
+            if snapshots.is_dir() and any(snapshots.iterdir()):
+                return True
+    return False
+
+
+def _engine_availability() -> dict:
+    """Which engines are actually runnable — venv present AND weights on disk.
+
+    Checking only for the venv let the UI offer an engine whose model had never
+    finished downloading; picking it then blocked for the worker's full 600s
+    ready timeout before failing with no useful message.
+    """
+    base = PROJECT_ROOT
+
+    def venv(folder: str) -> bool:
+        return (base / folder / ".venv" / "Scripts" / "python.exe").exists()
+
+    return {
+        # IndexTTS2 and Fish Speech keep weights in their own checkpoints/ dir
+        # rather than the HF cache layout.
+        "indextts2": venv("index-tts") and (base / "index-tts" / "checkpoints" / "gpt.pth").exists(),
+        "fish": venv("fish-speech") and (base / "fish-speech" / "checkpoints" / "s2-pro").exists(),
+        "qwen": venv("qwen-tts") and _hf_model_present(
+            base / "qwen-tts" / "hf_cache", "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base"),
+        "voxcpm": venv("voxcpm") and _hf_model_present(
+            base / "voxcpm" / "hf_cache", "models--openbmb--VoxCPM2"),
+    }
+
+
+def _resolve_engine(cfg: dict | None = None) -> str:
+    """The engine to actually run with.
+
+    Falls back to any installed engine rather than silently using the built-in
+    default, which is how every run ended up on VoxCPM2 regardless of what the
+    UI showed.
+    """
+    cfg = _load_config() if cfg is None else cfg
+    available = _engine_availability()
+    chosen = cfg.get("tts_engine")
+    if chosen and available.get(chosen):
+        return chosen
+
+    # Prefer the recommended engine, then anything else installed. The order
+    # must match what the UI dropdown advertises, or a first launch would
+    # quietly settle on an engine the user was not steered towards.
+    order = [DEFAULT_ENGINE] + [e for e in USER_FACING_ENGINES if e != DEFAULT_ENGINE]
+    fallback = next((name for name in order if available.get(name)), None)
+    if chosen and fallback:
+        logger.warning("Configured engine %r is not installed; using %r instead.",
+                       chosen, fallback)
+    if fallback:
+        # Persist so the UI and the backend agree from here on.
+        cfg["tts_engine"] = fallback
+        _save_config(cfg)
+        return fallback
+
+    return chosen or DEFAULT_ENGINE
 
 
 @app.route("/")
@@ -53,10 +132,17 @@ def api_get_config():
 
 @app.route("/api/config", methods=["POST"])
 def api_save_config():
-    cfg = request.get_json(silent=True) or {}
+    """Merge the posted keys into the stored config.
+
+    This must not overwrite: the front-end posts only the four fields it owns,
+    while install_dependencies.bat writes installed_engines. A wholesale
+    replace silently wiped that list the first time the user clicked Scan.
+    """
+    incoming = request.get_json(silent=True) or {}
     allowed_keys = {"mo2_path", "csv_path", "tts_engine", "language", "installed_engines"}
-    cleaned = {k: v for k, v in cfg.items() if k in allowed_keys}
-    _save_config(cleaned)
+    cfg = _load_config()
+    cfg.update({k: v for k, v in incoming.items() if k in allowed_keys})
+    _save_config(cfg)
     return jsonify({"ok": True})
 
 
@@ -67,19 +153,13 @@ def api_health():
 
 @app.route("/api/engines")
 def api_engines():
-    base = PROJECT_ROOT
-    result = {
-        "indextts2": (base / "index-tts" / ".venv" / "Scripts" / "python.exe").exists()
-                     and (base / "index-tts" / "checkpoints").exists(),
-        "qwen":       (base / "qwen-tts" / ".venv" / "Scripts" / "python.exe").exists(),
-        "fish":       (base / "fish-speech" / ".venv" / "Scripts" / "python.exe").exists()
-                     and (base / "fish-speech" / "checkpoints" / "s2-pro").exists(),
-        "voxcpm":     (base / "voxcpm" / ".venv" / "Scripts" / "python.exe").exists(),
-    }
-    # Cross-reference with installed_engines list from config — if user marked
-    # something as installed in config but the filesystem disagrees, fall back
-    # to the filesystem (it's the source of truth for "runnable").
-    return jsonify(result)
+    """Report which engines can actually run.
+
+    The filesystem is the source of truth. config's installed_engines only
+    records what the installer attempted, so an engine listed there whose
+    weights are missing is still reported as unavailable.
+    """
+    return jsonify(_engine_availability())
 
 
 @socketio.on("connect")
@@ -207,7 +287,7 @@ def api_preview_audio():
 
 
 import threading
-from mo2_pipeline import build_work_list, run_generation, OUTPUT_MOD_NAME
+from mo2_pipeline import build_work_list, run_generation, filter_completed, OUTPUT_MOD_NAME
 from mo2_integration.user_selections import UserSelections, SelectionReason
 from mo2_integration.session_state import SessionState, SessionStatus
 from mo2_integration.progress_tracker import ProgressTracker
@@ -309,15 +389,12 @@ def on_start_process(data):
         socketio.emit("error", {"message": f"missing field: {e}", "recoverable": True})
         return
 
+    saved: SessionState | None = None
     if data.get("resume"):
-        # Load saved selections from session state instead of UI inputs
-        output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
-        state_path = output_dir / "_session_state.json"
-        saved = SessionState.load(state_path)
+        # Load saved selections from session state instead of UI inputs.
+        saved = SessionState.load(mo2_path / "mods" / OUTPUT_MOD_NAME / "_session_state.json")
         if saved:
             selected_mods = saved.selected_mods
-            # For resume, let the pipeline rebuild the work list from scratch;
-            # the manifest will skip already-done files.
 
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -353,27 +430,59 @@ def on_start_process(data):
         user_selections=user_sel,
     )
 
+    engine_name = _resolve_engine()
+
+    # Drop everything that is already generated. Without this the work list is
+    # rebuilt in full on every start and the whole mod gets re-synthesised.
+    todo, skipped_existing = filter_completed(work, output_dir, engine_name=engine_name)
+
+    # On resume, keep the original session's totals so the user sees
+    # "3400 / 5000 done", not "0 / 1600 remaining".
+    completed_files = list(saved.completed_files) if saved else []
+    all_stems = saved.work_list if saved else [w.stem for w in work]
+    started_at = saved.started_at if saved else \
+        __import__("datetime").datetime.utcnow().isoformat()
+
+    # Files finished by an earlier session that this one is skipping still
+    # count as done for progress purposes.
+    already_done = {w.stem for w in work} - {w.stem for w in todo}
+    for stem in already_done:
+        if stem not in completed_files:
+            completed_files.append(stem)
+
     session = SessionState(
         path=state_path,
         status=SessionStatus.IN_PROGRESS,
         phase="prepare",
-        work_list=[w.stem for w in work],
-        completed_files=[],
+        work_list=all_stems,
+        completed_files=completed_files,
         selected_mods=selected_mods,
-        started_at=__import__("datetime").datetime.utcnow().isoformat(),
+        started_at=started_at,
     )
     session.save()
 
     _active_session["state"] = session
     _active_session["pause_requested"] = False
 
-    tracker = ProgressTracker(total=len(work))
+    socketio.emit("work_planned", {
+        "total": len(all_stems),
+        "todo": len(todo),
+        "skipped_existing": skipped_existing,
+        "engine": engine_name,
+    })
+
+    tracker = ProgressTracker(total=len(todo))
 
     def progress_cb(file_name: str, voice_type: str, plugin: str):
         tracker.advance(file_name, voice_type, plugin)
         session.mark_complete(file_name)
         session.save()
-        socketio.emit("progress", {"phase": session.phase, **tracker.snapshot()})
+        socketio.emit("progress", {
+            "phase": session.phase,
+            "overall_completed": len(session.completed_files),
+            "overall_total": len(session.work_list),
+            **tracker.snapshot(),
+        })
 
     def phase_cb(phase: str):
         session.phase = phase
@@ -383,12 +492,10 @@ def on_start_process(data):
     def should_pause() -> bool:
         return _active_session.get("pause_requested", False)
 
-    engine_name = _load_config().get("tts_engine", "voxcpm")
-
     def worker():
         try:
             summary = run_generation(
-                work_list=work,
+                work_list=todo,
                 output_mod_dir=output_dir,
                 on_progress=progress_cb,
                 on_phase_change=phase_cb,
@@ -405,6 +512,8 @@ def on_start_process(data):
                 socketio.emit("complete", {
                     "generated": summary["generated"],
                     "skipped_error": summary["skipped_error"],
+                    "skipped_existing": skipped_existing,
+                    "recovered": summary.get("recovered", 0),
                     "output_dir": str(output_dir),
                 })
                 session.delete()
@@ -546,7 +655,7 @@ def on_regenerate_voice(data):
     socketio.emit("regen_started", {"stem": stem})
 
     fuz_path = output_dir / "sound" / "voice" / plugin / voice_type / f"{stem}.fuz"
-    engine_name = _load_config().get("tts_engine", "voxcpm")
+    engine_name = _resolve_engine()
 
     def worker():
         try:

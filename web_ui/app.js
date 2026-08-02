@@ -1195,11 +1195,31 @@ document.getElementById("btn-cancel").addEventListener("click", () => {
 
 // ---------- Step 5: Complete ----------
 function renderComplete(payload) {
-  const { generated, skipped_error, output_dir } = payload;
-  document.getElementById("complete-summary").innerHTML =
-    `<p>${t("step5.summary", { generated, skippedError: skipped_error })}</p>` +
-    `<p>${t("step5.output", { outputDir: escapeHtml(output_dir || "") })}</p>`;
+  const { generated, skipped_error, skipped_existing, recovered, output_dir } = payload;
+  let html = `<p>${t("step5.summary", { generated, skippedError: skipped_error })}</p>`;
+  // Explain a small "generated" number before the user reads it as files
+  // going missing.
+  if (skipped_existing) {
+    html += `<p>${t("step5.skipped_existing", { n: skipped_existing })}</p>`;
+  }
+  if (recovered) {
+    html += `<p>${t("step5.recovered", { n: recovered })}</p>`;
+  }
+  html += `<p>${t("step5.output", { outputDir: escapeHtml(output_dir || "") })}</p>`;
+  document.getElementById("complete-summary").innerHTML = html;
 }
+
+// Emitted once the backend knows how much of the work list is already done.
+// Without this the user sees the total drop between runs with no explanation.
+socket.on("work_planned", ({ total, todo, skipped_existing, engine }) => {
+  state.workPlanned = { total, todo, skipped_existing, engine };
+  const log = document.getElementById("process-log");
+  const line = document.createElement("div");
+  line.textContent = t("step4.plan_line", {
+    engine, todo, total, skipped: skipped_existing,
+  });
+  log.appendChild(line);
+});
 
 socket.on("complete", (payload) => {
   state.processing = false;
