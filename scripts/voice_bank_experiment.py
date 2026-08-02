@@ -57,6 +57,15 @@ DEFAULT_VOICE_TYPES = [
 
 MODES = ("per-line", "voice-bank", "voice-bank+emo")
 
+DEFAULT_EMO_ALPHAS = (0.0, 0.4, 0.8, 1.0)
+
+
+def _english_for(stem: str) -> str:
+    """Original English line, for judging whether the translation and the
+    cloned delivery match the source. Empty when not in the lookup."""
+    from voice_bank import _load_english_lookup
+    return _load_english_lookup().get(stem.lower(), "")
+
 
 def collect_lines(voice_types, per_type: int, ref_dir: Path,
                   min_ref_seconds: float = 0.0) -> dict[tuple[str, str], list[dict]]:
@@ -113,7 +122,8 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--per-type", type=int, default=6,
                         help="lines per voice type (>=3 for a meaningful consistency figure)")
-    parser.add_argument("--emo-alpha", type=float, default=0.8)
+    parser.add_argument("--emo-alphas", type=float, nargs="+", default=list(DEFAULT_EMO_ALPHAS),
+                        help="emotion strengths to sweep for voice-bank+emo")
     parser.add_argument("--min-ref-seconds", type=float, default=0.0,
                         help="only use lines whose original audio is at least this "
                              "long; short barks make speaker embeddings unreliable")
@@ -164,23 +174,36 @@ def main() -> int:
     engine = create_engine("indextts2")
     engine.initialize()
 
-    items = []
+    # Expand voice-bank+emo into one run per alpha. Alpha controls how much of
+    # the line's own delivery is layered onto the steady voice, and the useful
+    # setting is the point where expressiveness returns without the timbre
+    # drifting back — a curve, not a single value.
+    runs: list[tuple[str, float]] = []
     for mode in args.modes:
-        logger.info("=== mode: %s ===", mode)
-        mode_dir = args.out_dir / mode.replace("+", "_")
+        if mode == "voice-bank+emo":
+            runs.extend((f"voice-bank+emo@{a:g}", a) for a in args.emo_alphas)
+        else:
+            runs.append((mode, 0.0))
+
+    items = []
+    for label, alpha in runs:
+        logger.info("=== %s ===", label)
+        mode_dir = args.out_dir / label.replace("+", "_").replace("@", "_")
         mode_dir.mkdir(parents=True, exist_ok=True)
+        uses_bank = label != "per-line"
+        uses_emotion = label.startswith("voice-bank+emo")
 
         for n, line in enumerate(lines_flat, 1):
             if not line["own_ref"]:
                 continue
             key = (line["plugin"].lower(), line["voice_type"].lower())
             bank = banks.get(key)
-            if mode != "per-line" and not bank:
+            if uses_bank and not bank:
                 logger.warning("  no bank for %s; skipping", key)
                 continue
 
-            reference = line["own_ref"] if mode == "per-line" else bank
-            emotion = line["own_ref"] if mode == "voice-bank+emo" else None
+            reference = bank if uses_bank else line["own_ref"]
+            emotion = line["own_ref"] if uses_emotion else None
 
             out_wav = mode_dir / f"{line['voice_type']}__{line['stem']}.wav"
             start = time.perf_counter()
@@ -188,14 +211,14 @@ def main() -> int:
                 reference_audio=str(reference), text=line["text"],
                 output_path=str(out_wav), speed=1.0,
                 emotion_audio=str(emotion) if emotion else None,
-                emotion_alpha=args.emo_alpha,
+                emotion_alpha=alpha,
             )
             if not ok or not out_wav.exists():
                 logger.warning("  generation failed: %s", line["stem"])
                 continue
 
             items.append({
-                "label": mode,
+                "label": label,
                 "generated": str(out_wav),
                 "text": line["text"],
                 # Scored against the line's own original audio in every mode,
@@ -203,6 +226,8 @@ def main() -> int:
                 "reference": str(line["own_ref"]),
                 "group": f"{line['plugin']}/{line['voice_type']}",
                 "id": f"{line['voice_type']}/{line['stem']}",
+                "english": _english_for(line["stem"]),
+                "emo_alpha": alpha if uses_emotion else None,
                 "seconds": round(time.perf_counter() - start, 2),
             })
             logger.info("  [%d/%d] %s", n, len(lines_flat), line["stem"])
