@@ -124,6 +124,32 @@ Two more Runalip CSV gotchas (also silent failures with "Can't find file" entrie
 - **Voice-type folders may legitimately start with `_`** (some mods, e.g. `_FemaleUniqueOnean`). The underscore is part of the on-disk folder name — preserve it verbatim. Don't strip or normalise it in the CSV.
 - The `[Runalip] Error the file ".../FaceFXWrapper.exe" does not fit.` line is a **non-fatal** CRC32 hash mismatch warning per Perchik71's forum discussion — ignore it; it does not affect lip generation.
 
+### Generation Manifest Contract
+`utils.GenerationManifest` decides what a re-run skips. Two rules keep the CLI and Web UI paths in sync:
+
+- **Always build keys with `GenerationManifest.make_key(plugin, voice_type, stem)`.** A previous Web-UI-only path keyed entries by bare stem with a different hash, so the two paths could not see each other's work and each regenerated the other's output. Bare-stem entries are still honoured on read for backwards compatibility; nothing should write them.
+- **Pass `params={"engine": ...}` to both `record()` and `should_generate()`.** Without it, switching engines looks like "same text, output already on disk" and the whole run is skipped. Add any new setting that changes the audio (reference mode, `emo_alpha`, ...) to this dict. Entries lacking `params` are treated as valid so upgrades don't force a full regeneration.
+
+`should_generate()` must be given the artifact that actually survives a run — the **`.fuz`** for the Web UI path, since `run_generation` deletes its `_wav` working tree on completion.
+
+### Testing
+```
+uv run pytest              # 59 tests, ~6s; gpu/external markers excluded by default
+uv run scripts/smoke.py    # end-to-end resume/skip scenarios, 22 checks, ~2s
+```
+
+No GPU or Skyrim install is needed for either:
+
+| Piece | Location | Purpose |
+|-------|----------|---------|
+| `MockEngine` | `tts_engine.py` (`create_engine("mock")`) | Writes a real WAV instantly and appends every call to a JSONL log. Assertions read that log — "the re-run generated nothing" is "no new lines". Env: `CVP_MOCK_LOG`, `CVP_MOCK_CRASH_AT` (simulate a kill), `CVP_MOCK_FAIL_RATE`. Registered but deliberately absent from the Web UI dropdown (`USER_FACING_ENGINES`). |
+| MO2 sandbox | `tests/fixtures/sandbox.py` | Synthetic MO2 instance in `tmp_path`. Source voices are plain `.wav` — `mod_scanner.AUDIO_EXTENSIONS` accepts them, so no FUZ has to be built. |
+| Tool stubs | `tests/conftest.py` | Stand in for Runalip and the FUZ chain. They reject a truncated WAV like the real binaries do, so recovery tests can't pass by packing garbage. |
+
+`-m external` covers the real Runalip/FUZ binaries; `-m gpu` covers real engines. Both are opt-in.
+
+**Put dev scripts in `scripts/`, not `tools/`.** Windows paths are case-insensitive, so `tools/` resolves to the existing `Tools/` external-binaries directory, which `.gitignore` excludes wholesale — files written there are silently untrackable.
+
 ### CSV Encoding
 All CSV files must use **`utf-8-sig`** encoding (BOM) for compatibility with Chinese characters and Excel.
 
