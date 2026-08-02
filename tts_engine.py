@@ -53,6 +53,20 @@ class TTSEngine(ABC):
         """Load model weights and prepare for inference."""
         pass
 
+    #: Set once per class the first time an unsupported argument is ignored,
+    #: so a 10k-file run logs the limitation once rather than 10k times.
+    _unsupported_warned: set = None
+
+    def _warn_unsupported(self, feature: str, detail: str = "") -> None:
+        if self.__class__._unsupported_warned is None:
+            self.__class__._unsupported_warned = set()
+        if feature in self.__class__._unsupported_warned:
+            return
+        self.__class__._unsupported_warned.add(feature)
+        logger.warning("%s does not support %s; ignoring it.%s",
+                       self.__class__.__name__, feature,
+                       f" {detail}" if detail else "")
+
     @abstractmethod
     def generate(
         self,
@@ -61,17 +75,30 @@ class TTSEngine(ABC):
         output_path: str,
         speed: float = 1.0,
         ref_text: str = None,
+        emotion_audio: str = None,
+        emotion_alpha: float = 1.0,
     ) -> bool:
         """
         Generate speech audio.
 
         Args:
-            reference_audio: Path to reference audio for voice cloning.
+            reference_audio: Path to reference audio for voice cloning. This is
+                      the *timbre* prompt — either the line's own original
+                      audio, or an aggregated speaker reference from
+                      voice_bank.build_voice_bank().
             text: Chinese text to synthesize.
             output_path: Where to write the output WAV.
             speed: Speech rate multiplier (1.0 = natural).
             ref_text: Transcript of reference audio for voice cloning quality.
-                      Used by Qwen3-TTS; ignored by IndexTTS2.
+                      Used by Qwen3-TTS, Fish Speech and VoxCPM2; ignored by
+                      IndexTTS2.
+            emotion_audio: Optional separate *emotion* prompt. IndexTTS2 keeps
+                      timbre and emotion apart, so passing the line's own
+                      original audio here while reference_audio holds a voice
+                      bank preserves each line's delivery on top of a steady
+                      voice. Other engines ignore it — they have only one
+                      prompt slot, and it is already spoken for.
+            emotion_alpha: How strongly emotion_audio applies, 0.0-1.0.
 
         Returns:
             True on success, False on failure.
@@ -140,13 +167,22 @@ class IndexTTS2Engine(TTSEngine):
         finally:
             os.chdir(original_cwd)
 
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None) -> bool:
+    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
+                 emotion_audio=None, emotion_alpha=1.0) -> bool:
         if not self._model:
             raise RuntimeError("Model not initialized. Call initialize() first.")
 
         original_cwd = os.getcwd()
         os.chdir(self._indextts_dir)
         try:
+            # IndexTTS2 conditions on timbre and emotion separately. With no
+            # emotion prompt it falls back to using the speaker prompt for
+            # both, which is the historical behaviour.
+            kwargs = {}
+            if emotion_audio:
+                kwargs["emo_audio_prompt"] = os.path.abspath(str(emotion_audio))
+                kwargs["emo_alpha"] = emotion_alpha
+
             self._model.infer(
                 spk_audio_prompt=os.path.abspath(str(reference_audio)),
                 text=text,
@@ -154,6 +190,7 @@ class IndexTTS2Engine(TTSEngine):
                 use_random=False,
                 verbose=False,
                 speed=speed,
+                **kwargs,
             )
             return True
         except Exception as e:
@@ -193,8 +230,6 @@ class QwenTTSEngine(TTSEngine):
     dependency conflicts. The worker loads the model once and stays alive,
     communicating via stdin/stdout JSON protocol.
     """
-
-    _speed_warned = False
 
     def __init__(self, model_name: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base", **kwargs):
         self._model_name = model_name
@@ -267,13 +302,17 @@ class QwenTTSEngine(TTSEngine):
 
         logger.info("Qwen TTS worker ready.")
 
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None) -> bool:
+    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
+                 emotion_audio=None, emotion_alpha=1.0) -> bool:
         if not self.is_initialized():
             raise RuntimeError("Worker not running. Call initialize() first.")
 
-        if speed != 1.0 and not QwenTTSEngine._speed_warned:
-            logger.warning("Qwen TTS does not support speed control. Ignoring speed=%.2f.", speed)
-            QwenTTSEngine._speed_warned = True
+        if speed != 1.0:
+            self._warn_unsupported("speed control", f"(speed={speed:.2f})")
+        if emotion_audio:
+            self._warn_unsupported(
+                "a separate emotion prompt",
+                "It has one prompt slot, already used for timbre.")
 
         request = {
             "cmd": "generate",
@@ -342,8 +381,6 @@ class FishSpeechEngine(TTSEngine):
     communicating via stdin/stdout JSON protocol.
     """
 
-    _speed_warned = False
-
     def __init__(self, fish_dir: Path = None, **kwargs):
         self._fish_dir = fish_dir or (PROJECT_ROOT / "fish-speech")
         self._python_exe = self._fish_dir / ".venv" / "Scripts" / "python.exe"
@@ -411,13 +448,17 @@ class FishSpeechEngine(TTSEngine):
 
         logger.info("Fish Speech S2 worker ready.")
 
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None) -> bool:
+    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
+                 emotion_audio=None, emotion_alpha=1.0) -> bool:
         if not self.is_initialized():
             raise RuntimeError("Worker not running. Call initialize() first.")
 
-        if speed != 1.0 and not FishSpeechEngine._speed_warned:
-            logger.warning("Fish Speech S2 does not support speed control. Ignoring speed=%.2f.", speed)
-            FishSpeechEngine._speed_warned = True
+        if speed != 1.0:
+            self._warn_unsupported("speed control", f"(speed={speed:.2f})")
+        if emotion_audio:
+            self._warn_unsupported(
+                "a separate emotion prompt",
+                "It has one prompt slot, already used for timbre.")
 
         request = {
             "cmd": "generate",
@@ -484,8 +525,6 @@ class VoxCPMEngine(TTSEngine):
     dependency conflicts. The worker loads the model once and stays alive,
     communicating via stdin/stdout JSON protocol.
     """
-
-    _speed_warned = False
 
     def __init__(self, voxcpm_dir: Path = None, **kwargs):
         self._voxcpm_dir = voxcpm_dir or (PROJECT_ROOT / "voxcpm")
@@ -557,13 +596,17 @@ class VoxCPMEngine(TTSEngine):
 
         logger.info("VoxCPM2 worker ready.")
 
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None) -> bool:
+    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
+                 emotion_audio=None, emotion_alpha=1.0) -> bool:
         if not self.is_initialized():
             raise RuntimeError("Worker not running. Call initialize() first.")
 
-        if speed != 1.0 and not VoxCPMEngine._speed_warned:
-            logger.warning("VoxCPM2 does not support speed control. Ignoring speed=%.2f.", speed)
-            VoxCPMEngine._speed_warned = True
+        if speed != 1.0:
+            self._warn_unsupported("speed control", f"(speed={speed:.2f})")
+        if emotion_audio:
+            self._warn_unsupported(
+                "a separate emotion prompt",
+                "It has one prompt slot, already used for timbre.")
 
         request = {
             "cmd": "generate",
@@ -667,7 +710,8 @@ class MockEngine(TTSEngine):
     def is_initialized(self) -> bool:
         return self._initialized
 
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None, **kwargs) -> bool:
+    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
+                 emotion_audio=None, emotion_alpha=1.0, **kwargs) -> bool:
         if not self._initialized:
             raise RuntimeError("Model not initialized. Call initialize() first.")
 
@@ -679,6 +723,10 @@ class MockEngine(TTSEngine):
             "reference_audio": str(reference_audio),
             "ref_text": ref_text,
             "speed": speed,
+            # Recorded so tests can assert which reference mode was used
+            # without inspecting audio.
+            "emotion_audio": str(emotion_audio) if emotion_audio else None,
+            "emotion_alpha": emotion_alpha,
             "extra": {k: str(v) for k, v in kwargs.items()},
             "timestamp": time.time(),
         })
