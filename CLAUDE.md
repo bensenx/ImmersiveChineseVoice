@@ -20,6 +20,8 @@ Chinese Voice Project is an automated toolkit that replaces English voice lines 
 | **Utilities** | `check_and_fix_missing.py`, `audit_english_files.py`, `tool_force_generate.py`, `fix_voice.py`, `fix_lip_duration.py` | Repair/completion tools |
 | **TTS Engine** | `tts_engine.py` | TTS abstraction (IndexTTS2 + Qwen3-TTS + Fish Speech S2 + VoxCPM2) |
 | **Comparison** | `compare_engines.py` | A/B engine comparison with HTML listening page |
+| **Voice Bank** | `voice_bank.py` | Aggregated per-voice-type timbre reference |
+| **Voice Studio** | `voice_studio.py`, `scripts/make_voice_lines.py` | Voice *new* lines that have no original recording |
 | **Shared Utils** | `utils.py` | Audio conversion, FUZ parsing, pinyin, file indexing |
 | **Pipeline** | `pipeline.py` | Unified orchestrator for all steps |
 
@@ -124,6 +126,13 @@ Two more Runalip CSV gotchas (also silent failures with "Can't find file" entrie
 - **Voice-type folders may legitimately start with `_`** (some mods, e.g. `_FemaleUniqueOnean`). The underscore is part of the on-disk folder name — preserve it verbatim. Don't strip or normalise it in the CSV.
 - The `[Runalip] Error the file ".../FaceFXWrapper.exe" does not fit.` line is a **non-fatal** CRC32 hash mismatch warning per Perchik71's forum discussion — ignore it; it does not affect lip generation.
 
+### Voice Bank and Voice Studio
+`voice_bank.build_voice_bank(source_root, plugin, voice_type)` pools several clips from one voice type into a single timbre reference, because in Skyrim one voice type is one voice actor. Measured against per-line referencing it raises within-voice-type timbre consistency substantially and removes catastrophic per-line failures (a 1-second bark makes a poor speaker prompt). Returns `None` when a voice type has fewer than `MIN_CLIPS` usable clips, and callers must fall back to per-line referencing. `build_bank_from_files()` applies the same rules to arbitrary recordings.
+
+The bank is sized to `TARGET_SECONDS = 14.0` because `infer_v2.py` truncates the speaker prompt at 15s — longer costs encode time and is discarded. Decoded clips are cached under `temp_processing/voice_bank/` keyed by *source folder hash plus stem*; the stem alone collides across different recording sets.
+
+`voice_studio.py` generates voice files for lines that were never recorded (new NPCs, expanded dialogue). It reuses the existing Runalip → xWMAEncode → BmlFuzEncode chain, so the only new parts are the reference (a voice bank instead of the line's own audio, which does not exist) and the output layout (`<out>/sound/voice/<plugin>/<voice_type>/<stem>.fuz`, a drop-in mod folder). `utils.get_pinyin_text` passes Latin text through unchanged, so English lines get correct FaceFX lip-sync from the same code path.
+
 ### Generation Manifest Contract
 `utils.GenerationManifest` decides what a re-run skips. Two rules keep the CLI and Web UI paths in sync:
 
@@ -134,7 +143,7 @@ Two more Runalip CSV gotchas (also silent failures with "Can't find file" entrie
 
 ### Testing
 ```
-uv run pytest              # 59 tests, ~6s; gpu/external markers excluded by default
+uv run pytest              # 138 tests, ~12s; gpu/external markers excluded by default
 uv run scripts/smoke.py    # end-to-end resume/skip scenarios, 22 checks, ~2s
 ```
 

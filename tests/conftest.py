@@ -43,6 +43,22 @@ def mock_log(tmp_path, monkeypatch) -> Path:
     return log_path
 
 
+@pytest.fixture(autouse=True)
+def _drop_cached_engines():
+    """Forget engines held between calls.
+
+    ``mo2_pipeline`` keeps a loaded engine alive per process, which is right in
+    production and wrong here: MockEngine binds its call-log path when it is
+    constructed, so the first test to touch it would otherwise pin every later
+    test's log to a tmp_path that no longer exists.
+    """
+    import mo2_pipeline
+
+    mo2_pipeline._cached_engine_by_name.clear()
+    yield
+    mo2_pipeline._cached_engine_by_name.clear()
+
+
 @pytest.fixture
 def stub_external_tools(monkeypatch):
     """Replace Runalip and the FUZ packer with fast in-process stubs.
@@ -52,6 +68,7 @@ def stub_external_tools(monkeypatch):
     under test even though the binaries are not.
     """
     import mo2_pipeline
+    import voice_studio
 
     runalip_calls = []
     pack_calls = []
@@ -89,7 +106,9 @@ def stub_external_tools(monkeypatch):
         output_path.write_bytes(b"FUZE" + wav_path.read_bytes()[:64])
         return True
 
-    monkeypatch.setattr(mo2_pipeline, "run_runalip", fake_run_runalip)
-    monkeypatch.setattr(mo2_pipeline, "process_single_file", fake_process_single_file)
+    # Both modules import the tools by name, so both bindings need replacing.
+    for module in (mo2_pipeline, voice_studio):
+        monkeypatch.setattr(module, "run_runalip", fake_run_runalip)
+        monkeypatch.setattr(module, "process_single_file", fake_process_single_file)
 
     return {"runalip_calls": runalip_calls, "pack_calls": pack_calls}

@@ -190,18 +190,36 @@ def select_bank_clips(
     target_seconds: float = TARGET_SECONDS,
     candidate_limit: int = CANDIDATE_LIMIT,
 ) -> list[tuple[Path, Path, dict]]:
-    """Pick the clips that go into the bank.
+    """Pick the clips that go into the bank for one game voice type.
 
     Returns (source_path, decoded_wav_path, stats) in the order they should be
     concatenated. `exclude` holds stems to leave out — an experiment must keep
     the lines it is going to score out of the reference built for them.
     """
     exclude = {s.lower() for s in (exclude or set())}
+    clips = [p for p in list_source_clips(source_root, plugin, voice_type)
+             if p.stem.lower() not in exclude]
+    return select_clips(clips, temp_dir=temp_dir, target_seconds=target_seconds,
+                        candidate_limit=candidate_limit, prefix=voice_type)
+
+
+def select_clips(
+    clips: list[Path],
+    *,
+    temp_dir: Path | None = None,
+    target_seconds: float = TARGET_SECONDS,
+    candidate_limit: int = CANDIDATE_LIMIT,
+    prefix: str = "bank",
+) -> list[tuple[Path, Path, dict]]:
+    """The selection itself, over any list of audio files.
+
+    Split out from `select_bank_clips` so the same rules apply to a folder of
+    recordings someone supplies for a custom voice — the scoring has nothing to
+    do with where the audio came from.
+    """
     temp_dir = Path(temp_dir or (PROJECT_ROOT / "temp_processing" / "voice_bank"))
     temp_dir.mkdir(parents=True, exist_ok=True)
 
-    clips = [p for p in list_source_clips(source_root, plugin, voice_type)
-             if p.stem.lower() not in exclude]
     if not clips:
         return []
 
@@ -214,7 +232,13 @@ def select_bank_clips(
 
     scored: list[tuple[float, Path, Path, dict]] = []
     for src in _spread(clips, candidate_limit):
-        decoded = temp_dir / f"{voice_type}_{src.stem}.wav"
+        # The decode cache is shared across banks, so the name has to identify
+        # the source folder too. Game filenames are unique, but "take1.wav"
+        # from two different recording sessions is not, and reusing the wrong
+        # decode would silently build a bank from someone else's audio.
+        folder_tag = hashlib.md5(
+            str(src.resolve().parent).encode("utf-8")).hexdigest()[:8]
+        decoded = temp_dir / f"{prefix}_{folder_tag}_{src.stem}.wav"
         if not decoded.exists() and not convert_audio_to_wav(
                 src, decoded, temp_dir=temp_dir, sample_rate=BANK_SAMPLE_RATE):
             continue
@@ -277,6 +301,35 @@ def _concatenate(parts: list[Path], out_path: Path) -> bool:
         wf.setframerate(BANK_SAMPLE_RATE)
         wf.writeframes(merged.tobytes())
     return True
+
+
+def build_bank_from_files(
+    clips: list[Path],
+    out_path: Path,
+    *,
+    target_seconds: float = TARGET_SECONDS,
+    min_clips: int = 1,
+    temp_dir: Path | None = None,
+) -> Path | None:
+    """Build a timbre reference from recordings someone supplies directly.
+
+    `min_clips` defaults to 1 here, unlike the game-voice-type path: if a user
+    hands over a single 20-second recording that is all the material there is,
+    and refusing it would be refusing the whole request. The quality rules
+    (length window, clipping, silence) still apply, so a folder of unusable
+    audio returns None rather than a bad reference.
+    """
+    chosen = select_clips(clips, temp_dir=temp_dir, target_seconds=target_seconds,
+                          prefix=out_path.stem)
+    if len(chosen) < min_clips:
+        logger.info("Custom voice bank not built: %d usable clip(s) of %d",
+                    len(chosen), len(clips))
+        return None
+    if not _concatenate([decoded for _src, decoded, _stats in chosen], out_path):
+        return None
+    logger.info("Custom voice bank: %d clips, %.1fs -> %s", len(chosen),
+                sum(s["duration"] for _s, _d, s in chosen), out_path)
+    return out_path
 
 
 def build_voice_bank(

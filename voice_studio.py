@@ -1,0 +1,324 @@
+"""Generate voice files for lines that were never recorded.
+
+The rest of this project re-voices dialogue that already exists: every line has
+an original audio file to clone from and a filename the game already expects.
+A mod author adding a new NPC has neither. What they do have is a list of
+filenames the Creation Kit expects, the text of each line, and a voice they
+want it to sound like.
+
+Everything downstream of "make a WAV" is identical to the existing pipeline —
+Runalip for the .lip, xWMAEncode + BmlFuzEncode for the .fuz — so this module
+is mostly about the two things that differ:
+
+  * the reference voice comes from a voice bank (a game voice type, or the
+    author's own recordings) rather than from the line's own audio, because
+    there is no such audio;
+  * the output is a standalone, drop-in mod folder rather than an edit to an
+    existing one.
+
+The result is `<output_dir>/sound/voice/<plugin>/<voice_type>/<stem>.fuz`,
+which is exactly where Skyrim looks.
+
+Language is not a constraint here: `utils.get_pinyin_text` passes Latin text
+through untouched, and FaceFX lip-syncs from those phonemes directly, so an
+English line gets correct lip-sync from the same code path a Chinese one does.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import logging
+import re
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from tts_engine import DEFAULT_ENGINE
+from utils import (
+    GenerationManifest, convert_audio_to_wav, get_pinyin_text, run_runalip,
+)
+from voice_bank import build_bank_from_files, build_voice_bank
+from yakitori_pack import process_single_file
+
+logger = logging.getLogger(__name__)
+
+#: Skyrim resolves voice files by exact name. Anything the Creation Kit can
+#: produce fits this; anything that does not is a typo or a pasted path.
+_SAFE_STEM = re.compile(r"^[A-Za-z0-9_\-.]+$")
+
+AUDIO_SUFFIXES = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".xwm", ".fuz"}
+
+
+@dataclass
+class StudioLine:
+    """One line to voice: the filename the plugin expects, and what to say."""
+    file_name: str
+    text: str
+
+    @property
+    def stem(self) -> str:
+        return Path(self.file_name.strip()).stem
+
+    def problem(self) -> str | None:
+        """Why this line cannot be generated, or None."""
+        if not self.text.strip():
+            return "台词为空"
+        raw = self.file_name.strip()
+        if not raw:
+            return "文件名为空"
+        if "/" in raw or "\\" in raw:
+            # Taking the basename would quietly ignore the folders they typed
+            # and put the file somewhere else than they asked.
+            return f"只填文件名，不要带路径：{raw}"
+        stem = self.stem
+        if not stem:
+            return "文件名为空"
+        if not _SAFE_STEM.match(stem):
+            return f"文件名含非法字符：{stem}"
+        return None
+
+
+@dataclass
+class StudioResult:
+    file_name: str
+    text: str
+    fuz: Path | None = None
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.fuz is not None
+
+
+@dataclass
+class StudioJob:
+    """Everything one batch needs. Kept as a value so the Web UI, the CLI and
+    the tests all describe a job the same way."""
+    lines: list[StudioLine]
+    plugin: str
+    voice_type: str
+    reference: Path
+    output_dir: Path
+    engine_name: str = DEFAULT_ENGINE
+    speed: float = 1.0
+    emotion_alpha: float = 1.0
+    extras: dict = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+
+def parse_line_table(text: str) -> tuple[list[StudioLine], list[str]]:
+    """Read `filename<TAB|,>text` rows pasted in or exported from a tool.
+
+    Returns (lines, errors). Tab first, then comma: Creation Kit dialogue
+    exports are tab-separated, and dialogue text is full of commas, so
+    splitting on a comma when a tab is present would cut a line in half.
+    """
+    lines: list[StudioLine] = []
+    errors: list[str] = []
+
+    for n, raw in enumerate(text.splitlines(), 1):
+        row = raw.strip()
+        if not row or row.startswith("#"):
+            continue
+        if "\t" in row:
+            file_name, _, body = row.partition("\t")
+        elif "," in row:
+            parsed = next(csv.reader(io.StringIO(row)), [])
+            if len(parsed) < 2:
+                errors.append(f"第 {n} 行：无法拆分文件名与台词")
+                continue
+            file_name, body = parsed[0], ",".join(parsed[1:])
+        else:
+            errors.append(f"第 {n} 行：缺少分隔符（文件名 <Tab> 台词）")
+            continue
+
+        line = StudioLine(file_name.strip(), body.strip())
+        problem = line.problem()
+        if problem:
+            errors.append(f"第 {n} 行：{problem}")
+            continue
+        lines.append(line)
+
+    seen: dict[str, int] = {}
+    for line in lines:
+        key = line.stem.lower()
+        seen[key] = seen.get(key, 0) + 1
+    for stem, count in seen.items():
+        if count > 1:
+            # One filename cannot hold two lines; whichever ran last would win
+            # silently and the author would hear the wrong take in game.
+            errors.append(f"文件名重复 {count} 次：{stem}")
+
+    return lines, errors
+
+
+def reference_from_voice_type(source_root: Path, plugin: str, voice_type: str,
+                              *, cache_dir: Path | None = None) -> Path | None:
+    """A bank pooled from a game voice type — the 'sound like a vanilla NPC' case."""
+    return build_voice_bank(source_root, plugin, voice_type, cache_dir=cache_dir)
+
+
+def reference_from_recordings(paths: list[Path], out_path: Path) -> Path | None:
+    """A bank pooled from the author's own audio.
+
+    Accepts a folder or a list of files so "point at the folder of takes I just
+    recorded" works without asking anyone to pick the best one by hand.
+    """
+    files: list[Path] = []
+    for path in paths:
+        path = Path(path)
+        if path.is_dir():
+            files.extend(sorted(p for p in path.rglob("*")
+                                if p.is_file() and p.suffix.lower() in AUDIO_SUFFIXES))
+        elif path.is_file():
+            files.append(path)
+    if not files:
+        return None
+    return build_bank_from_files(files, out_path)
+
+
+# ---------------------------------------------------------------------------
+# Generation
+# ---------------------------------------------------------------------------
+
+def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
+    """Generate every line in the job, returning one result per line.
+
+    A failing line does not abort the batch: an author generating forty lines
+    should get the thirty-nine that worked plus a list of what to fix, not
+    nothing.
+    """
+    from mo2_pipeline import _get_engine
+
+    results: list[StudioResult] = []
+    todo: list[StudioLine] = []
+    for line in job.lines:
+        problem = line.problem()
+        if problem:
+            results.append(StudioResult(line.file_name, line.text, error=problem))
+        else:
+            todo.append(line)
+
+    if not todo:
+        return results
+    if not Path(job.reference).exists():
+        raise FileNotFoundError(f"Reference audio missing: {job.reference}")
+
+    engine = _get_engine(job.engine_name)
+    output_dir = Path(job.output_dir)
+    final_dir = output_dir / "sound" / "voice" / job.plugin / job.voice_type
+    final_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        # Runalip walks <src_voice_root>/<Plugin>/<VoiceType>/<File Name>, so
+        # the root handed to it must be the sound/voice root — see CLAUDE.md.
+        voice_root = tmp / "sound" / "voice"
+        wav_dir = voice_root / job.plugin / job.voice_type
+        wav_dir.mkdir(parents=True, exist_ok=True)
+
+        generated: list[tuple[StudioLine, Path]] = []
+        for n, line in enumerate(todo, 1):
+            if progress:
+                progress("tts", n, len(todo), line.file_name)
+            out_wav = wav_dir / f"{line.stem}.wav"
+            try:
+                ok = engine.generate(
+                    reference_audio=str(job.reference),
+                    text=line.text,
+                    output_path=str(out_wav),
+                    speed=job.speed,
+                )
+            except Exception as e:                       # noqa: BLE001 - reported per line
+                logger.warning("TTS raised for %s: %s", line.file_name, e)
+                results.append(StudioResult(line.file_name, line.text, error=f"TTS 异常：{e}"))
+                continue
+            if not ok or not out_wav.exists():
+                results.append(StudioResult(line.file_name, line.text, error="TTS 生成失败"))
+                continue
+            generated.append((line, out_wav))
+
+        if generated:
+            if progress:
+                progress("lip", 0, len(generated), "")
+            # One Runalip call for the batch — it costs seconds to start and
+            # is the slow part of a small job if run per file.
+            run_runalip(
+                csv_rows=[{
+                    "State": "",
+                    "Plugin": job.plugin,
+                    "File Name": f"{line.stem}.wav",
+                    "Voice Type": job.voice_type,
+                    "Dialogue 1": "",
+                    # Phonemes, not characters. Chinese must be pinyin or
+                    # Runalip silently emits nothing; Latin text passes through.
+                    "Dialogue 2": get_pinyin_text(line.text),
+                } for line, _wav in generated],
+                src_voice_root=str(voice_root),
+                label="voice_studio",
+            )
+
+        for n, (line, out_wav) in enumerate(generated, 1):
+            if progress:
+                progress("pack", n, len(generated), line.file_name)
+            lip_path = out_wav.with_suffix(".lip")
+            if not lip_path.exists():
+                results.append(StudioResult(line.file_name, line.text,
+                                            error="Runalip 未生成 .lip 口型文件"))
+                continue
+            final_fuz = final_dir / f"{line.stem}.fuz"
+            try:
+                process_single_file(wav_path=out_wav, output_path=final_fuz,
+                                    lip_path=lip_path, mode="fuz")
+            except Exception as e:                       # noqa: BLE001
+                results.append(StudioResult(line.file_name, line.text,
+                                            error=f"FUZ 打包异常：{e}"))
+                continue
+            if not final_fuz.exists():
+                results.append(StudioResult(line.file_name, line.text, error="FUZ 打包失败"))
+                continue
+            results.append(StudioResult(line.file_name, line.text, fuz=final_fuz))
+
+    _record(job, [r for r in results if r.ok])
+    return results
+
+
+def _record(job: StudioJob, done: list[StudioResult]) -> None:
+    """Log what was made into the same manifest the main pipeline uses, so a
+    re-run of the studio can skip finished lines and an engine change can
+    invalidate them."""
+    if not done:
+        return
+    manifest = GenerationManifest(
+        manifest_path=Path(job.output_dir) / "generation_manifest.json")
+    params = {"engine": job.engine_name, "source": "voice_studio",
+              "reference": Path(job.reference).name}
+    for result in done:
+        manifest.record(
+            GenerationManifest.make_key(job.plugin, job.voice_type,
+                                        Path(result.file_name).stem),
+            result.text, params=params,
+        )
+    manifest.save()
+
+
+def preview(text: str, reference: Path, out_wav: Path, *,
+            engine_name: str = DEFAULT_ENGINE, speed: float = 1.0) -> bool:
+    """One line, audio only — for auditioning a voice before running a batch."""
+    from mo2_pipeline import _get_engine
+
+    out_wav = Path(out_wav)
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    ref = Path(reference)
+    if ref.suffix.lower() != ".wav":
+        decoded = out_wav.with_name(f"_ref_{ref.stem}.wav")
+        if not convert_audio_to_wav(ref, decoded):
+            return False
+        ref = decoded
+    engine = _get_engine(engine_name)
+    return bool(engine.generate(reference_audio=str(ref), text=text,
+                                output_path=str(out_wav), speed=speed)
+                and out_wav.exists())

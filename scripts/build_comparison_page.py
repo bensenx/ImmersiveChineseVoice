@@ -18,12 +18,20 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import sys
 from collections import OrderedDict, defaultdict
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+
+#: Length bands come from voice_bank_experiment. Short lines are scored and
+#: displayed separately because they fail differently: there is less reference
+#: audio to clone from and less text to settle into, so an average over both
+#: would be carried by the long lines.
+BAND_ORDER = ["short", "long"]
+BAND_TITLES = {"short": "短句", "long": "长句", "": "全部"}
 
 
 def _rel(path: str | None, base: Path) -> str | None:
@@ -37,6 +45,54 @@ def _rel(path: str | None, base: Path) -> str | None:
 
 def _fmt(value, spec="{:.3f}") -> str:
     return spec.format(value) if isinstance(value, (int, float)) else "–"
+
+
+def _band_of(entry: dict) -> str:
+    band = entry.get("band")
+    if band:
+        return band
+    match = re.search(r"\[([^\]]+)\]\s*$", entry.get("group") or "")
+    return match.group(1) if match else ""
+
+
+def _band_key(band: str) -> tuple:
+    return (BAND_ORDER.index(band) if band in BAND_ORDER else len(BAND_ORDER), band)
+
+
+def _mean(values):
+    vals = [v for v in values if isinstance(v, (int, float))]
+    return sum(vals) / len(vals) if vals else None
+
+
+def band_summaries(items: list[dict], metrics: dict, summary: dict) -> dict:
+    """(band, label) -> aggregates, recomputed from per-item metrics.
+
+    eval_audio aggregates per label over the whole run; splitting by band has
+    to happen here. Consistency is the exception — it is a property of a set of
+    clips, not of one, so it is taken from the per-group figures eval_audio
+    already computed and averaged over the groups belonging to each band.
+    """
+    grouped: "defaultdict[tuple[str, str], list[dict]]" = defaultdict(list)
+    for it in items:
+        m = metrics.get((it["label"], it["id"]))
+        if m is not None:
+            grouped[(_band_of(it), it["label"])].append(m)
+
+    out = {}
+    for (band, label), rows in grouped.items():
+        by_group = (summary.get(label) or {}).get("timbre_consistency_by_group") or {}
+        consist = _mean(v for g, v in by_group.items()
+                        if _band_of({"group": g}) == band)
+        out[(band, label)] = {
+            "n": len(rows),
+            "ser_mean": _mean(m.get("ser") for m in rows),
+            "ser_max": max((m["ser"] for m in rows
+                            if isinstance(m.get("ser"), (int, float))), default=None),
+            "timbre_similarity_mean": _mean(m.get("timbre_similarity") for m in rows),
+            "timbre_consistency_mean": consist,
+            "duration_ratio_mean": _mean(m.get("duration_ratio") for m in rows),
+        }
+    return out
 
 
 def _load(run_dir: Path) -> tuple[list[dict], dict]:
@@ -65,6 +121,8 @@ body { margin:0; padding:24px; background:var(--bg); color:var(--fg);
 h1 { font-size:20px; margin:0 0 4px; }
 h2 { font-size:15px; margin:28px 0 10px; color:var(--muted);
      font-weight:600; letter-spacing:.02em; }
+h3 { font-size:13.5px; margin:16px 0 6px; font-weight:600; }
+.muted { color:var(--muted); font-weight:400; }
 .sub { color:var(--muted); font-size:13px; margin-bottom:20px; }
 table.summary { border-collapse:collapse; margin:12px 0 8px; font-size:13px; }
 table.summary th, table.summary td { padding:5px 12px; text-align:right;
@@ -134,7 +192,7 @@ def build(run_dir: Path, out_name: str = "compare.html") -> Path:
     by_line: "OrderedDict[str, dict]" = OrderedDict()
     for it in items:
         entry = by_line.setdefault(it["id"], {
-            "id": it["id"], "group": it.get("group", ""),
+            "id": it["id"], "group": it.get("group", ""), "band": it.get("band", ""),
             "text": it.get("text", ""), "english": it.get("english", ""),
             "reference": it.get("reference"), "clips": {},
         })
@@ -142,9 +200,9 @@ def build(run_dir: Path, out_name: str = "compare.html") -> Path:
         if not entry["english"] and it.get("english"):
             entry["english"] = it["english"]
 
-    by_group: "defaultdict[str, list]" = defaultdict(list)
+    by_group: "defaultdict[tuple[str, str], list]" = defaultdict(list)
     for entry in by_line.values():
-        by_group[entry["group"]].append(entry)
+        by_group[(_band_of(entry), entry["group"])].append(entry)
 
     out: list[str] = []
     a = out.append
@@ -157,24 +215,34 @@ def build(run_dir: Path, out_name: str = "compare.html") -> Path:
       f"{len(by_line)} 句 × {len(labels)} 种条件</div>")
 
     # -- summary ----------------------------------------------------------
-    if summary:
-        a("<h2>客观指标</h2><table class='summary'><tr>"
-          "<th>条件</th><th>SER</th><th>SER最大</th><th>音色相似度</th>"
-          "<th>声线一致性</th><th>时长比</th></tr>")
-        best = max((s.get("timbre_consistency_mean") or 0) for s in summary.values())
-        for label in labels:
-            s = summary.get(label)
-            if not s:
+    per_band = band_summaries(items, metrics, summary)
+    bands = sorted({band for band, _label in per_band}, key=_band_key)
+
+    if per_band:
+        a("<h2>客观指标</h2>")
+        for band in bands:
+            rows = {label: per_band[(band, label)] for label in labels
+                    if (band, label) in per_band}
+            if not rows:
                 continue
-            consist = s.get("timbre_consistency_mean")
-            cls = " class='best'" if consist == best else ""
-            a(f"<tr{cls}><td>{html.escape(label)}</td>"
-              f"<td>{_fmt(s.get('ser_mean'))}</td>"
-              f"<td>{_fmt(s.get('ser_max'))}</td>"
-              f"<td>{_fmt(s.get('timbre_similarity_mean'))}</td>"
-              f"<td><b>{_fmt(consist)}</b></td>"
-              f"<td>{_fmt(s.get('duration_ratio_mean'))}</td></tr>")
-        a("</table>")
+            n = max(r["n"] for r in rows.values())
+            if len(bands) > 1 or band:
+                a(f"<h3>{html.escape(BAND_TITLES.get(band, band))}"
+                  f"<span class='muted'> · 每种条件 {n} 句</span></h3>")
+            a("<table class='summary'><tr>"
+              "<th>条件</th><th>SER</th><th>SER最大</th><th>音色相似度</th>"
+              "<th>声线一致性</th><th>时长比</th></tr>")
+            best = max((r.get("timbre_consistency_mean") or 0) for r in rows.values())
+            for label, r in rows.items():
+                consist = r.get("timbre_consistency_mean")
+                cls = " class='best'" if consist and consist == best else ""
+                a(f"<tr{cls}><td>{html.escape(label)}</td>"
+                  f"<td>{_fmt(r.get('ser_mean'))}</td>"
+                  f"<td>{_fmt(r.get('ser_max'))}</td>"
+                  f"<td>{_fmt(r.get('timbre_similarity_mean'))}</td>"
+                  f"<td><b>{_fmt(consist)}</b></td>"
+                  f"<td>{_fmt(r.get('duration_ratio_mean'))}</td></tr>")
+            a("</table>")
         a("<div class='legend'>"
           "<b>SER</b> 拼音音节错误率，越低越好（0 = 完全正确）。"
           "<b>音色相似度</b> 与该句原版英文音频的余弦距离——音色库模式下必然偏低，"
@@ -182,6 +250,9 @@ def build(run_dir: Path, out_name: str = "compare.html") -> Path:
           "<b>声线一致性</b> 同一声音类型内各句之间的相似度，越高越稳，"
           "这是判断音色库是否有效的主指标。"
           "<b>时长比</b> 生成时长 ÷ 原版时长，越接近 1.0 越贴合原口型。"
+          "<br>短句和长句分开统计：短句参考音频只有一秒左右，可供克隆的音色信息本就少，"
+          "混在一起平均会被长句盖过去。短句的一致性数值本身也更不可靠——"
+          "一秒音频算出的说话人向量噪声很大，横向比较各条件仍然成立，绝对值不要单独解读。"
           "</div>")
 
     # -- filters ----------------------------------------------------------
@@ -193,8 +264,13 @@ def build(run_dir: Path, out_name: str = "compare.html") -> Path:
     a("</div>")
 
     # -- lines ------------------------------------------------------------
-    for group, entries in by_group.items():
-        a(f"<h2>{html.escape(group)}</h2>")
+    for (band, group), entries in sorted(by_group.items(),
+                                         key=lambda kv: (_band_key(kv[0][0]), kv[0][1])):
+        pretty = re.sub(r"\s*\[([^\]]+)\]\s*$",
+                        lambda m: " · " + BAND_TITLES.get(m.group(1), m.group(1)), group)
+        if band and not pretty.endswith(BAND_TITLES.get(band, band)):
+            pretty += " · " + BAND_TITLES.get(band, band)
+        a(f"<h2>{html.escape(pretty)}</h2>")
         for entry in entries:
             a("<div class='line'><header>")
             a(f"<span class='zh'>{html.escape(entry['text'])}</span>")

@@ -19,6 +19,12 @@ Two controls matter:
   * every mode generates the identical set of lines, so `consist` differences
     cannot come from the text.
 
+Lines are drawn in two length bands (see BANDS). Short lines are sampled
+deliberately: they are the weakest part of the current output, and they are
+also where a per-line reference is least able to describe a speaker — a
+one-second bark carries almost no timbre, so if the bank helps anywhere it
+should help most here. Reporting only long lines would hide that.
+
 Usage:
   uv run --project index-tts scripts/voice_bank_experiment.py
   ... then: uv run scripts/eval_audio.py --items Output_CN/_voice_bank_exp/eval_items.json
@@ -31,12 +37,13 @@ import json
 import logging
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from filter_logic import should_skip_voice  # noqa: E402
 from utils import convert_audio_to_wav, get_audio_duration  # noqa: E402
 from voice_bank import build_voice_bank, list_source_clips  # noqa: E402
 
@@ -59,6 +66,41 @@ MODES = ("per-line", "voice-bank", "voice-bank+emo")
 
 DEFAULT_EMO_ALPHAS = (0.0, 0.4, 0.8, 1.0)
 
+#: Length bands to sample lines from. `chars` is the translated Chinese text,
+#: `ref` the decoded original audio in seconds.
+#:
+#: The two bands are different problems, not two points on one scale. A long
+#: line gives the cloner several seconds of the speaker to work from and enough
+#: text to settle into a rhythm; a short line gives it neither, which is where
+#: the current output is weakest. Averaging them together would let the long
+#: ones carry the score.
+Band = namedtuple("Band", "name min_chars max_chars min_ref max_ref")
+
+BANDS = {
+    "short": Band("short", 2, 6, 0.4, 2.2),
+    "long": Band("long", 10, 10**6, 3.0, 30.0),
+}
+
+
+#: `呢` is a normal particle ("你呢？"), so filter_logic cannot treat it as a
+#: tone character — but "呢啊啊啊！" (Nnyyyaarrgghh!) still reaches generation.
+#: Scoring pinyin error against a target like that is meaningless, and with
+#: only five short lines per voice type one such line would dominate the band's
+#: average. Excluded here rather than in filter_logic, which is production
+#: behaviour and not this script's to change.
+_EXTRA_TONE_CHARS = frozenset("呢喏呐嘶噜咕嘟啧")
+
+
+def _has_semantic_content(text: str, minimum: int = 2) -> bool:
+    from filter_logic import _TONE_CHARS, _TONE_PATTERNS
+    stripped = text
+    for pattern in _TONE_PATTERNS:
+        stripped = stripped.replace(pattern, "")
+    kept = [c for c in stripped
+            if "一" <= c <= "鿿"
+            and c not in _TONE_CHARS and c not in _EXTRA_TONE_CHARS]
+    return len(kept) >= minimum
+
 
 def _english_for(stem: str) -> str:
     """Original English line, for judging whether the translation and the
@@ -67,36 +109,52 @@ def _english_for(stem: str) -> str:
     return _load_english_lookup().get(stem.lower(), "")
 
 
-def collect_lines(voice_types, per_type: int, ref_dir: Path,
-                  min_ref_seconds: float = 0.0) -> dict[tuple[str, str], list[dict]]:
-    """Find translated lines that also have source audio, grouped by voice type.
+def collect_lines(voice_types, bands: list[Band], per_band: int, ref_dir: Path,
+                  ) -> dict[tuple[str, str, str], list[dict]]:
+    """Find translated lines that also have source audio, keyed by
+    (plugin, voice_type, band).
 
-    `min_ref_seconds` filters on the *decoded* reference length. It matters:
-    Skyrim is full of one-second barks, and a speaker embedding taken from
-    0.65s of audio is mostly noise. Without this knob an experiment can only
-    ever see the short-clip regime and would not know it.
+    Two filters do real work here:
+
+    * `should_skip_voice` is the production filter. Without it the short band
+      fills up with shouts and grunts ("呀啊啊啊啊！", the Thu'um words) which
+      the pipeline never generates, so the experiment would be measuring audio
+      no user will ever hear.
+    * the band's `ref` window applies to the *decoded* length. Skyrim is full
+      of one-second barks, and a speaker embedding taken from 0.65s of audio is
+      mostly noise — a fact that has to be visible in the results rather than
+      averaged away.
     """
-    wanted = {(p.lower(), v.lower()) for p, v in voice_types}
     available = {
         (p.lower(), v.lower()): {c.stem.lower(): c for c in list_source_clips(SOURCE_ROOT, p, v)}
         for p, v in voice_types
     }
+    wanted = {(p, v, b.name) for p, v in available for b in bands}
     ref_dir.mkdir(parents=True, exist_ok=True)
 
-    found: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    found: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     with CSV_PATH.open("r", encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             plugin = (row.get("Plugin") or "").strip()
             vtype = (row.get("Voice Type") or "").strip()
-            key = (plugin.lower(), vtype.lower())
-            if key not in wanted or len(found[key]) >= per_type:
+            vkey = (plugin.lower(), vtype.lower())
+            if vkey not in available:
                 continue
-            text = (row.get("Dialogue 1 - English") or "").strip()
-            stem = Path((row.get("File Name") or "").strip()).stem.lower()
-            # Very short lines carry too little audio to judge a voice by.
-            if not text or not stem or len(text) < 8:
+            raw = (row.get("Dialogue 1 - English") or "").strip()
+            name = (row.get("File Name") or "").strip()
+            stem = Path(name).stem.lower()
+            if not raw or not stem:
                 continue
-            source = available[key].get(stem)
+
+            skip, _reason, text = should_skip_voice(name, raw, vtype,
+                                                    row.get("Dialogue 2 - English"))
+            if skip or not text or not _has_semantic_content(text):
+                continue
+
+            band = next((b for b in bands if b.min_chars <= len(text) <= b.max_chars), None)
+            if band is None or len(found[(*vkey, band.name)]) >= per_band:
+                continue
+            source = available[vkey].get(stem)
             if not source:
                 continue
 
@@ -105,29 +163,37 @@ def collect_lines(voice_types, per_type: int, ref_dir: Path,
             own = ref_dir / f"{vtype}__{stem}.wav"
             if not own.exists() and not convert_audio_to_wav(source, own):
                 continue
-            if min_ref_seconds and (get_audio_duration(own) or 0) < min_ref_seconds:
+            duration = get_audio_duration(own) or 0
+            if not (band.min_ref <= duration <= band.max_ref):
                 continue
 
-            found[key].append({
-                "stem": stem, "plugin": plugin, "voice_type": vtype,
-                "text": text, "source": source, "own_ref": own,
+            found[(*vkey, band.name)].append({
+                "stem": stem, "plugin": plugin, "voice_type": vtype, "band": band.name,
+                "text": text, "source": source, "own_ref": own, "ref_seconds": duration,
             })
-            if all(len(found[k]) >= per_type for k in wanted):
+            if all(len(found[k]) >= per_band for k in wanted):
                 break
-    return found
+
+    for key in wanted:
+        if len(found[key]) < per_band:
+            logger.warning("Only %d/%d lines for %s", len(found[key]), per_band, key)
+    return {k: v for k, v in found.items() if v}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--per-type", type=int, default=6,
-                        help="lines per voice type (>=3 for a meaningful consistency figure)")
+    parser.add_argument("--per-band", type=int, default=5,
+                        help="lines per voice type per length band "
+                             "(>=3 for a meaningful consistency figure)")
+    parser.add_argument("--bands", nargs="+", default=list(BANDS), choices=list(BANDS),
+                        help="which length bands to sample")
     parser.add_argument("--emo-alphas", type=float, nargs="+", default=list(DEFAULT_EMO_ALPHAS),
                         help="emotion strengths to sweep for voice-bank+emo")
-    parser.add_argument("--min-ref-seconds", type=float, default=0.0,
-                        help="only use lines whose original audio is at least this "
-                             "long; short barks make speaker embeddings unreliable")
     parser.add_argument("--modes", nargs="+", default=list(MODES), choices=list(MODES))
+    parser.add_argument("--dry-run", action="store_true",
+                        help="select lines and build banks, but load no model — "
+                             "checks the sampling without paying for a GPU run")
     parser.add_argument("-o", "--out-dir", type=Path, default=OUT_DIR)
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
@@ -145,29 +211,44 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     ref_dir = args.out_dir / "_refs"
 
-    logger.info("Collecting lines (min reference %.1fs)...", args.min_ref_seconds)
-    by_type = collect_lines(DEFAULT_VOICE_TYPES, args.per_type, ref_dir,
-                            args.min_ref_seconds)
-    for (plugin, vtype), lines in by_type.items():
-        durations = sorted(get_audio_duration(ln["own_ref"]) or 0 for ln in lines)
-        logger.info("  %s/%s: %d lines, ref %.2f-%.2fs (median %.2fs)",
-                    plugin, vtype, len(lines),
-                    durations[0], durations[-1], durations[len(durations) // 2])
-    lines_flat = [ln for lines in by_type.values() for ln in lines]
+    bands = [BANDS[name] for name in args.bands]
+    logger.info("Collecting lines in bands: %s", ", ".join(b.name for b in bands))
+    by_group = collect_lines(DEFAULT_VOICE_TYPES, bands, args.per_band, ref_dir)
+    for (plugin, vtype, band), lines in sorted(by_group.items()):
+        durations = sorted(ln["ref_seconds"] for ln in lines)
+        chars = sorted(len(ln["text"]) for ln in lines)
+        logger.info("  %s/%s [%s]: %d lines, ref %.2f-%.2fs, %d-%d chars",
+                    plugin, vtype, band, len(lines),
+                    durations[0], durations[-1], chars[0], chars[-1])
+    lines_flat = [ln for lines in by_group.values() for ln in lines]
     if not lines_flat:
         logger.error("No usable lines found.")
         return 1
 
-    # Build one bank per voice type, excluding every line under test so the
-    # bank cannot contain the very audio it is being compared against.
+    # One bank per voice type, shared by both bands, excluding every line under
+    # test — including the other band's — so the bank cannot contain the very
+    # audio it is being compared against.
+    excluded_by_type: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for (plugin, vtype, _band), lines in by_group.items():
+        excluded_by_type[(plugin, vtype)].update(ln["stem"] for ln in lines)
+
     banks = {}
-    for (plugin, vtype), lines in by_type.items():
-        banks[(plugin, vtype)] = build_voice_bank(
-            SOURCE_ROOT, lines[0]["plugin"], lines[0]["voice_type"],
-            cache_dir=args.out_dir / "_banks",
-            exclude={ln["stem"] for ln in lines},
+    for key, exclude in excluded_by_type.items():
+        sample = next(ln for (p, v, _b), lines in by_group.items()
+                      if (p, v) == key for ln in lines)
+        banks[key] = build_voice_bank(
+            SOURCE_ROOT, sample["plugin"], sample["voice_type"],
+            cache_dir=args.out_dir / "_banks", exclude=exclude,
         )
-        logger.info("  bank %s/%s -> %s", plugin, vtype, banks[(plugin, vtype)])
+        logger.info("  bank %s/%s -> %s", *key, banks[key])
+
+    if args.dry_run:
+        for (plugin, vtype, band), lines in sorted(by_group.items()):
+            print(f"\n{plugin}/{vtype} [{band}]")
+            for ln in lines:
+                print(f"  {ln['ref_seconds']:5.2f}s  {len(ln['text']):>2}字  "
+                      f"{ln['text']}    <- {_english_for(ln['stem'])}")
+        return 0
 
     from tts_engine import create_engine
     logger.info("Loading IndexTTS2...")
@@ -224,7 +305,12 @@ def main() -> int:
                 # Scored against the line's own original audio in every mode,
                 # so timbre similarity stays comparable across modes.
                 "reference": str(line["own_ref"]),
-                "group": f"{line['plugin']}/{line['voice_type']}",
+                # The band is part of the group so eval_audio computes timbre
+                # consistency within a band. Pooling the two would compare a
+                # one-second bark against a five-second speech and read the
+                # difference as instability.
+                "group": f"{line['plugin']}/{line['voice_type']} [{line['band']}]",
+                "band": line["band"],
                 "id": f"{line['voice_type']}/{line['stem']}",
                 "english": _english_for(line["stem"]),
                 "emo_alpha": alpha if uses_emotion else None,
