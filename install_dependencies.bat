@@ -1,7 +1,7 @@
-﻿@echo off
+@echo off
 setlocal enabledelayedexpansion
 
-:: --- Pre-flight: Windows build check (ASCII so old systems can read it) ---
+:: --- Pre-flight: Windows build check ---
 set "WIN_BUILD=0"
 for /f "delims=" %%a in ('powershell -NoProfile -Command "[System.Environment]::OSVersion.Version.Build" 2^>nul') do set "WIN_BUILD=%%a"
 if %WIN_BUILD% LSS 17763 goto :win_too_old
@@ -11,13 +11,7 @@ goto :win_ok
 echo.
 echo ============================================================
 echo  WARNING: Old Windows version detected ^(Build %WIN_BUILD%^).
-echo.
-echo  This installer uses UTF-8 batch scripts, which require
-echo  Windows 10 1809 ^(Build 17763, Oct 2018^) or newer.
-echo  On your system the Chinese text below may render as
-echo  gibberish and installation may fail.
-echo.
-echo  Recommended: update Windows, then re-run this script.
+echo  Windows 10 1809 ^(Build 17763^) or newer is recommended.
 echo ============================================================
 echo.
 set /p "ack=Continue anyway? [y/N]: "
@@ -29,260 +23,288 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo ======================================================================
-echo                Immersive Chinese Voice 环境安装脚本 (uv版)
+echo            Immersive Chinese Voice 一键环境与引擎安装向导
 echo ======================================================================
 echo.
 echo 请选择您的网络环境 / Please select your network environment:
 echo.
-echo [1] 中国大陆用户 (使用清华源加速 pip，使用 hf-mirror 加速模型下载)
-echo [2] International Users (Use default official sources)
+echo [1] 中国大陆用户 - 清华 PyPI 源 + 魔搭 ModelScope / HF-Mirror 双加速
+echo [2] International Users - Default official PyPI and HuggingFace
 echo.
 set /p "choice=请输入数字 [1/2] (默认 1): "
 if "%choice%"=="" set "choice=1"
 
-:: 设置环境变量
+set "TORCH_INDEX=https://download.pytorch.org/whl/cu128"
+set "DL_SOURCE=auto"
 if "%choice%"=="1" (
     set "UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
+    set "UV_PYTHON_INSTALL_MIRROR=https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone"
     set "HF_ENDPOINT=https://hf-mirror.com"
     set "HF_MIRROR=https://hf-mirror.com"
+    set "DL_SOURCE=auto"
     echo.
-    echo [已启用] 国内加速模式
-    echo - UV/Pip 源: 清华大学镜像
-    echo - HF 源: hf-mirror.com
+    echo [已启用] 国内高速加速模式 - 清华源 + ModelScope / HF-Mirror
 ) else (
     set "UV_INDEX_URL="
     set "HF_ENDPOINT="
     set "HF_MIRROR="
+    set "DL_SOURCE=hf"
     echo.
     echo [Enabled] International Mode
 )
 
 echo.
 echo =======================================================
-echo 1. 检查并安装 uv 包管理器...
+echo 1. 准备 uv 包管理器 (支持免预装 Python 裸机引导)...
 echo =======================================================
-where uv >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [INFO] 未检测到 uv，正在通过 pip 安装...
-    pip install uv
-    if %errorlevel% neq 0 (
-        echo [错误]无法安装 uv。请确保 python 已安装并添加到 PATH。
-        pause
-        exit /b 1
-    )
-    echo [成功] uv 已安装。
+set "UV_EXE=uv"
+if exist "%~dp0Tools\uv\uv.exe" (
+    set "UV_EXE=%~dp0Tools\uv\uv.exe"
+    echo [INFO] 使用内置便携版 uv: !UV_EXE!
 ) else (
-    echo [INFO] uv 已安装，版本：
-    uv --version
+    where uv >nul 2>nul
+    if !errorlevel! neq 0 (
+        echo [INFO] 未检测到 uv，尝试自动下载独立 uv.exe 到 Tools\uv\...
+        if not exist "Tools\uv" mkdir "Tools\uv"
+        powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile 'Tools\uv\uv.zip'; Expand-Archive -Force 'Tools\uv\uv.zip' 'Tools\uv'; del 'Tools\uv\uv.zip' } catch { exit 1 }"
+        if exist "%~dp0Tools\uv\uv.exe" (
+            set "UV_EXE=%~dp0Tools\uv\uv.exe"
+        ) else (
+            echo [INFO] 尝试通过系统 pip 安装 uv...
+            pip install uv
+            if !errorlevel! neq 0 (
+                echo [错误] 无法获取 uv。请将 uv.exe 放入 Tools\uv\ 或安装 Python 3.11。
+                pause
+                exit /b 1
+            )
+        )
+    )
 )
+"!UV_EXE!" --version
 
 echo.
 echo =======================================================
-echo 2. 安装根目录依赖 (Whisper, Tools)...
+echo 2. 同步主程序 Web UI 环境 (Python 3.10 / 3.11)...
 echo =======================================================
-echo [INFO] 正在创建/同步根目录虚拟环境...
-uv sync
-if %errorlevel% neq 0 (
-    echo [错误] 根目录环境同步失败！
+:check_venv_lock
+set "VENV_LOCKED=0"
+for /f "delims=" %%L in ('powershell -NoProfile -Command "$root = (Resolve-Path '.').Path; if (Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) }) { '1' } else { '0' }" 2^>nul') do set "VENV_LOCKED=%%L"
+if "!VENV_LOCKED!"=="1" (
+    echo.
+    echo [提示] 检测到本项目的 Python / Web UI 正在后台运行并占用 .venv 目录！
+    echo        请先关闭正在运行的 run_web_ui.bat 命令行窗口，然后按任意键继续...
+    pause >nul
+    goto :check_venv_lock
+)
+
+if exist ".venv\Scripts\python.exe" (
+    "!UV_EXE!" sync
+) else (
+    "!UV_EXE!" sync --python 3.11
+)
+if !errorlevel! neq 0 (
+    echo.
+    echo [错误] 根目录 .venv 环境同步失败！
+    echo [排查提示] 若上方出现 Access is denied ^(os error 5^)：
+    echo   请关闭所有正在运行的 Web UI 窗口、VSCode/IDE 终端或杀毒软件实时扫描后重试。
     pause
-    exit /b %errorlevel%
+    exit /b 1
 )
 
 echo.
 echo =======================================================
-echo 3. 请选择要安装的语音引擎 / Select TTS engine(s) to install:
+echo 3. 请选择要安装的本地语音克隆引擎 (支持逗号多选):
 echo =======================================================
 echo.
-echo [1] IndexTTS2 (推荐, 需要 ~6GB VRAM)
-echo [2] Qwen3-TTS (需要 ~8GB VRAM)
-echo [3] Fish Speech S2 (需要 ~12-24GB VRAM, ~11GB 磁盘空间)
-echo [4] VoxCPM2 (需要 ~8GB VRAM, 模型自动下载)
-echo [5] 全部安装 / Install All
+echo [1] VoxCPM2           (主力推荐, ~8GB 显存, 48kHz 超清跨语种 + 风格控制)
+echo [2] IndexTTS2         (甜点卡推荐, ~6GB 显存, 音色情绪解耦 + 拼音正音)
+echo [3] Fun-CosyVoice3    (轻量极速黑马, ~3.5GB 显存, 抗底噪无译制片腔)
+echo [4] Qwen3-TTS         (备选引擎, ~8GB 显存, 2GB 小体积权重)
+echo [5] 黄金双主力组合    (同时安装 VoxCPM2 + IndexTTS2)
 echo.
-set /p "engine_choice=请选择要安装的引擎,多个用逗号或空格分隔 (例如 1,4) / Select engines to install — comma/space separated (e.g. 1,4): "
-if "!engine_choice!"=="" set "engine_choice=4"
+set /p "engine_choice=请输入编号, 多个用逗号分隔 (默认 1): "
+if "!engine_choice!"=="" set "engine_choice=1"
 
-:: Ask whether to download model weights now (so we can prompt once instead of per engine)
 echo.
-set /p "model_dl=下载模型权重? (~9GB) / Download model weights now? [Y/n]: "
+set /p "model_dl=是否立即自动下载对应模型权重? (若已有网盘离线模型包可选 n) [Y/n]: "
 if /i "!model_dl!"=="n" (
     set "DOWNLOAD_MODELS=0"
 ) else (
     set "DOWNLOAD_MODELS=1"
 )
 
-:: Normalise separators: turn commas into spaces, then parse into a deduped digit list.
 set "engine_choice=!engine_choice:,= !"
 set "ENGINE_LIST="
 set "_session_installed="
 set "_session_first="
+set "_session_failed="
 for %%T in (!engine_choice!) do call :parse_token "%%T"
 goto :after_parse
 
 :parse_token
 set "_tok=%~1"
 if "!_tok!"=="5" (
-    for %%D in (1 2 3 4) do call :add_engine_digit %%D
+    call :add_engine_digit 1
+    call :add_engine_digit 2
     goto :eof
 )
 if "!_tok!"=="1" goto :_ok_tok
 if "!_tok!"=="2" goto :_ok_tok
 if "!_tok!"=="3" goto :_ok_tok
 if "!_tok!"=="4" goto :_ok_tok
-echo [警告 / WARN] 忽略无效输入 / ignoring invalid token: !_tok!
+echo [警告] 忽略无效编号: !_tok!
 goto :eof
 :_ok_tok
 call :add_engine_digit !_tok!
 goto :eof
 
 :add_engine_digit
-:: %1 = digit 1-4; appends ";<d>;" form to ENGINE_LIST without duplicates
 echo ;!ENGINE_LIST!; | findstr /c:";%~1;" >nul
 if !errorlevel! neq 0 set "ENGINE_LIST=!ENGINE_LIST!%~1;"
 goto :eof
 
 :after_parse
-
 if "!ENGINE_LIST!"=="" (
-    echo [错误 / ERROR] 未选择任何有效引擎 / No valid engines selected. Aborting.
+    echo [错误] 未选择有效引擎，已退出。
     pause
     exit /b 1
 )
 
-echo.
-echo [INFO] 将依次安装 / Installing in order: !ENGINE_LIST!
-echo.
-
-:: Loop through the parsed digits and dispatch to the matching :install_* block.
-:: We use call so each branch can `goto :eof` back to the next iteration.
 for %%E in (1 2 3 4) do (
     echo ;!ENGINE_LIST!; | findstr /c:";%%E;" >nul && (
-        if "%%E"=="1" call :install_indextts
-        if "%%E"=="2" call :install_qwen
-        if "%%E"=="3" call :install_fish
-        if "%%E"=="4" call :install_voxcpm
+        if "%%E"=="1" call :install_voxcpm
+        if "%%E"=="2" call :install_indextts
+        if "%%E"=="3" call :install_cosyvoice3
+        if "%%E"=="4" call :install_qwen
     )
 )
-
 goto :after_engines
+
+:install_voxcpm
+echo.
+echo [3a] 正在安装 VoxCPM2 独立环境...
+if not exist voxcpm mkdir voxcpm
+pushd voxcpm
+call :make_venv
+if "!_step_err!"=="1" goto :engine_env_failed
+if exist requirements.txt (
+    "!UV_EXE!" pip install -r requirements.txt modelscope
+) else (
+    "!UV_EXE!" pip install voxcpm soundfile modelscope
+)
+if !errorlevel! neq 0 set "_step_err=1"
+"!UV_EXE!" pip install --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
+if !errorlevel! neq 0 set "_step_err=1"
+popd
+call :verify_engine voxcpm voxcpm
+if "!DOWNLOAD_MODELS!"=="1" call :run_download voxcpm --cache-dir "%~dp0voxcpm\hf_cache"
+goto :eof
 
 :install_indextts
 echo.
-echo =======================================================
-echo 3a. 安装 IndexTTS2 环境依赖 (TTS, PyTorch CUDA)...
-echo -------------------------------------------------------
-echo 注意：PyTorch [CUDA版] 体积巨大。
-echo 即使使用了国内源，部分核心包仍可能下载缓慢，请耐心等待。
-echo =======================================================
+echo [3b] 正在安装 IndexTTS2 独立环境...
 if not exist index-tts (
-    echo [错误] index-tts/ 目录不存在！请先克隆 IndexTTS2 仓库。
+    echo [INFO] 正在拉取 IndexTTS2 运行库...
+    git clone https://github.com/index-tts/index-tts.git index-tts_upstream
+    if exist index-tts_upstream (
+        xcopy /E /I /Y index-tts_upstream\* index-tts\ >nul
+        rmdir /s /q index-tts_upstream
+    )
+)
+if not exist index-tts\pyproject.toml (
+    echo [警告] index-tts 目录不完整，请确认使用完整发布包或检查网络。
     goto :eof
 )
-cd index-tts
-echo [INFO] 正在创建/同步 IndexTTS2 虚拟环境...
-uv sync
-if !errorlevel! neq 0 (
-    echo [警告] IndexTTS2 环境同步失败！
-    cd ..
-    goto :eof
+pushd index-tts
+set "_step_err=0"
+if exist ".venv\Scripts\python.exe" (
+    "!UV_EXE!" sync
+) else (
+    "!UV_EXE!" sync --python 3.11
 )
-cd ..
-call :record_engine indextts2
+if !errorlevel! neq 0 set "_step_err=1"
+popd
+call :verify_engine indextts2 index-tts
 if "!DOWNLOAD_MODELS!"=="1" call :run_download indextts2
+goto :eof
+
+:install_cosyvoice3
+echo.
+echo [3c] 正在安装 Fun-CosyVoice3-0.5B 独立环境...
+if not exist cosyvoice mkdir cosyvoice
+pushd cosyvoice
+if not exist CosyVoice (
+    echo [INFO] 正在克隆 FunAudioLLM/CosyVoice 推理代码库...
+    git clone --recursive https://github.com/FunAudioLLM/CosyVoice.git CosyVoice
+)
+call :make_venv
+if "!_step_err!"=="1" goto :engine_env_failed
+"!UV_EXE!" pip uninstall whisper >nul 2>nul
+set "_pip_rc=0"
+if exist requirements.txt (
+    "!UV_EXE!" pip install -r requirements.txt
+    set "_pip_rc=!errorlevel!"
+)
+if !_pip_rc! neq 0 set "_step_err=1"
+"!UV_EXE!" pip install --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
+if !errorlevel! neq 0 set "_step_err=1"
+popd
+call :verify_engine cosyvoice3 cosyvoice
+if "!DOWNLOAD_MODELS!"=="1" call :run_download cosyvoice3
 goto :eof
 
 :install_qwen
 echo.
-echo =======================================================
-echo 3b. 安装 Qwen3-TTS 环境依赖...
-echo =======================================================
-if not exist qwen-tts (
-    mkdir qwen-tts
-)
-cd qwen-tts
-if not exist .venv (
-    echo [INFO] 正在创建 Qwen3-TTS 虚拟环境 (Python 3.11)...
-    uv venv --python 3.11
-)
-echo [INFO] 正在安装 Qwen3-TTS 依赖...
-uv pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu129
+echo [3d] 正在安装 Qwen3-TTS 独立环境...
+if not exist qwen-tts mkdir qwen-tts
+pushd qwen-tts
+call :make_venv
+if "!_step_err!"=="1" goto :engine_env_failed
 if exist requirements.txt (
-    uv pip install -r requirements.txt
+    "!UV_EXE!" pip install -r requirements.txt
 ) else (
-    uv pip install qwen-tts soundfile transformers accelerate
+    "!UV_EXE!" pip install qwen-tts soundfile transformers accelerate
 )
-echo [INFO] Qwen3-TTS 环境安装完成。
-cd ..
-call :record_engine qwen
+if !errorlevel! neq 0 set "_step_err=1"
+"!UV_EXE!" pip install --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
+if !errorlevel! neq 0 set "_step_err=1"
+popd
+call :verify_engine qwen qwen-tts
 if "!DOWNLOAD_MODELS!"=="1" call :run_download qwen
 goto :eof
 
-:install_fish
-echo.
-echo =======================================================
-echo 3c. 安装 Fish Speech S2 环境依赖...
-echo -------------------------------------------------------
-echo 需要 ~12-24GB VRAM, 模型文件约 11GB
-echo =======================================================
-if not exist fish-speech (
-    echo [INFO] 正在克隆 Fish Speech 仓库...
-    git clone https://github.com/fishaudio/fish-speech.git
-    if !errorlevel! neq 0 (
-        echo [错误] Fish Speech 仓库克隆失败！请检查网络连接。
-        goto :eof
-    )
-) else (
-    echo [INFO] fish-speech/ 目录已存在，跳过克隆。
-)
-cd fish-speech
-echo [INFO] 正在创建/同步 Fish Speech 虚拟环境...
-uv venv --python 3.12
-uv sync --extra cu129
-if !errorlevel! neq 0 (
-    echo [警告] Fish Speech 环境同步失败！
-    cd ..
+:make_venv
+:: Runs inside the engine folder. A .venv folder without python.exe is a
+:: half-built leftover: rebuild it instead of trusting the folder name.
+set "_step_err=0"
+if exist ".venv\Scripts\python.exe" goto :eof
+if exist .venv rmdir /s /q .venv
+"!UV_EXE!" venv --python 3.11
+if not exist ".venv\Scripts\python.exe" set "_step_err=1"
+goto :eof
+
+:engine_env_failed
+:: Without its own .venv, "uv pip install" would silently install into the
+:: root .venv instead, so stop this engine here.
+for %%I in (.) do set "_failed_dir=%%~nxI"
+popd
+echo [错误] !_failed_dir!\.venv 创建失败，已跳过该引擎的依赖安装。
+set "_session_failed=!_session_failed! !_failed_dir!"
+goto :eof
+
+:verify_engine
+:: %1 = engine id, %2 = folder. The Web UI only lists an engine as ready when
+:: <folder>\.venv\Scripts\python.exe exists, so check the same thing here.
+if not exist "%~2\.venv\Scripts\python.exe" set "_step_err=1"
+if "!_step_err!"=="1" (
+    echo [错误] %~1 的运行环境没有装成功 ^(%~2\.venv^)，请向上翻看报错信息。
+    set "_session_failed=!_session_failed! %~1"
     goto :eof
 )
-cd ..
-echo [INFO] Fish Speech S2 环境安装完成。
-call :record_engine fish
-if "!DOWNLOAD_MODELS!"=="1" call :run_download fish
+call :record_engine %~1
 goto :eof
 
-:install_voxcpm
-echo.
-echo =======================================================
-echo 3d. 安装 VoxCPM2 环境依赖...
-echo -------------------------------------------------------
-echo 需要 ~8GB VRAM
-echo 首次安装会从 HuggingFace 下载模型权重 (~9GB) 到 voxcpm\hf_cache。
-echo 不再依赖发布包内置缓存。
-echo =======================================================
-if not exist voxcpm (
-    mkdir voxcpm
-)
-cd voxcpm
-if not exist .venv (
-    echo [INFO] 正在创建 VoxCPM2 虚拟环境 (Python 3.11)...
-    uv venv --python 3.11
-)
-echo [INFO] 正在安装 PyTorch + CUDA...
-uv pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu129
-echo [INFO] 正在安装 VoxCPM2 依赖...
-if exist requirements.txt (
-    uv pip install -r requirements.txt
-) else (
-    uv pip install voxcpm soundfile
-)
-echo [INFO] VoxCPM2 环境安装完成。
-cd ..
-call :record_engine voxcpm
-if "!DOWNLOAD_MODELS!"=="1" call :run_download voxcpm --cache-dir "%~dp0voxcpm\hf_cache"
-goto :eof
-
-:: ---------- helpers ----------
 :record_engine
-:: %1 = canonical engine name
 if "!_session_first!"=="" set "_session_first=%~1"
 if "!_session_installed!"=="" (
     set "_session_installed=%~1"
@@ -292,7 +314,6 @@ if "!_session_installed!"=="" (
 goto :eof
 
 :run_download
-:: %1 = engine name, %2..%n = optional extra args (e.g. --cache-dir PATH)
 set "_dl_engine=%~1"
 shift
 set "_dl_extra="
@@ -302,45 +323,35 @@ set "_dl_extra=!_dl_extra! %~1"
 shift
 goto :_dl_collect
 :_dl_call
-echo [INFO] Downloading !_dl_engine! model weights (skip-if-present)...
-uv run python download_models.py --engine !_dl_engine! --skip-if-present !_dl_extra!
-if !errorlevel! neq 0 (
-    echo [警告 / WARN] 模型下载失败 / model download failed.
-    echo                首次生成时会自动重试 / will retry on first generation.
-)
+"!UV_EXE!" run python download_models.py --engine !_dl_engine! --source !DL_SOURCE! --skip-if-present !_dl_extra!
 goto :eof
 
 :after_engines
-echo.
-echo =======================================================
-echo 4. 配置运行时环境
-echo =======================================================
-
-:: 生成 set_env.bat 供后续脚本调用
 if defined HF_ENDPOINT (
-    echo set HF_ENDPOINT=%HF_ENDPOINT%> set_env.bat
-    echo set UV_INDEX_URL=%UV_INDEX_URL%>> set_env.bat
-    echo.>> set_env.bat
-    echo [成功] 已生成 set_env.bat。
-    echo 脚本会自动读取此配置以加速模型下载。
+    echo set "HF_ENDPOINT=%HF_ENDPOINT%"> set_env.bat
+    echo set "UV_INDEX_URL=%UV_INDEX_URL%">> set_env.bat
 ) else (
     if exist set_env.bat del set_env.bat
 )
 
-:: ---- Merge web_config.json with this session's installed engines ----
 if not "!_session_installed!"=="" (
-    echo [INFO] 更新 web_config.json...
     set "WEB_CFG_NEW=!_session_installed!"
     set "WEB_CFG_FIRST=!_session_first!"
-    uv run python -c "import json, os, pathlib; p=pathlib.Path('web_config.json'); cfg=json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}; new=os.environ['WEB_CFG_NEW'].split(';'); first=os.environ['WEB_CFG_FIRST']; installed=sorted(set(cfg.get('installed_engines', [])) | set(e for e in new if e)); cfg['installed_engines']=installed; cfg['tts_engine']=cfg.get('tts_engine') or first; p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8'); print('  - tts_engine =', cfg['tts_engine']); print('  - installed_engines =', installed)"
-    if !errorlevel! neq 0 (
-        echo [警告 / WARN] web_config.json 更新失败 / failed to update web_config.json
-    )
+    "!UV_EXE!" run python -c "import json, os, pathlib; p=pathlib.Path('web_config.json'); cfg=json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}; new=os.environ['WEB_CFG_NEW'].split(';'); first=os.environ['WEB_CFG_FIRST']; installed=sorted(set(cfg.get('installed_engines', [])) | set(e for e in new if e)); cfg['installed_engines']=installed; cfg['tts_engine']=cfg.get('tts_engine') or first; p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')"
 )
 
 echo.
-echo =======================================================
-echo 所有安装步骤已完成！ / All Done!
-echo =======================================================
+if not "!_session_failed!"=="" (
+    echo =======================================================
+    echo [未完成] 以下引擎的运行环境安装失败:!_session_failed!
+    echo   Web UI 中这些引擎会显示为未就绪，即使模型权重已经下载好。
+    echo   常见原因: 网络中断、磁盘空间不足、杀毒软件拦截、路径过长。
+    echo   请向上翻看红色报错，处理后重新运行本脚本并勾选同一引擎。
+    echo =======================================================
+) else (
+    echo =======================================================
+    echo 安装完成！双击 run_web_ui.bat 即可启动中文配音工坊。
+    echo =======================================================
+)
 endlocal
 pause

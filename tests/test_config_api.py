@@ -80,6 +80,10 @@ def _install_engine(root, name, *, with_model=True):
     layout = {
         "indextts2": ("index-tts", "checkpoints/gpt.pth"),
         "voxcpm": ("voxcpm", "hf_cache/hub/models--openbmb--VoxCPM2/snapshots/rev1/x.bin"),
+        "cosyvoice3": (
+            "cosyvoice",
+            "hf_cache/hub/models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512/snapshots/rev1/x.bin",
+        ),
         "qwen": ("qwen-tts",
                  "hf_cache/hub/models--Qwen--Qwen3-TTS-12Hz-1.7B-Base/snapshots/rev1/x.bin"),
         "fish": ("fish-speech", "checkpoints/s2-pro/model.pth"),
@@ -98,13 +102,13 @@ def test_nothing_installed_reports_all_unavailable(client):
     assert not any(client.get("/api/engines").get_json().values())
 
 
-@pytest.mark.parametrize("name", ["indextts2", "voxcpm", "qwen", "fish"])
+@pytest.mark.parametrize("name", ["indextts2", "voxcpm", "cosyvoice3", "qwen", "fish"])
 def test_fully_installed_engine_is_available(client, tmp_path, name):
     _install_engine(tmp_path / "project", name)
     assert client.get("/api/engines").get_json()[name] is True
 
 
-@pytest.mark.parametrize("name", ["indextts2", "voxcpm", "qwen", "fish"])
+@pytest.mark.parametrize("name", ["indextts2", "voxcpm", "cosyvoice3", "qwen", "fish"])
 def test_venv_without_weights_is_unavailable(client, tmp_path, name):
     """The regression that made the UI offer an engine that would then hang."""
     _install_engine(tmp_path / "project", name, with_model=False)
@@ -173,3 +177,28 @@ def test_resolve_prefers_the_recommended_engine(client, tmp_path):
     for name in ("indextts2", "qwen", "fish", "voxcpm"):
         _install_engine(tmp_path / "project", name)
     assert web_ui._resolve_engine() == web_ui.DEFAULT_ENGINE
+
+
+def test_engine_detail_separates_venv_from_weights(client, tmp_path, monkeypatch):
+    """Weights on disk but no engine venv must be reported as exactly that.
+
+    A user had the full CosyVoice3 checkpoint folder and still saw a bare
+    "not installed": the installer had downloaded weights after the venv
+    build failed. The detail view lets the UI name the missing half.
+    """
+    import web_ui
+
+    monkeypatch.setattr(web_ui, "PROJECT_ROOT", tmp_path)
+    ckpt = tmp_path / "cosyvoice" / "checkpoints" / "Fun-CosyVoice3-0.5B"
+    ckpt.mkdir(parents=True)
+    (ckpt / "cosyvoice3.yaml").write_text("x", encoding="utf-8")
+
+    detail = client.get("/api/engines?detail=1").get_json()
+    assert detail["cosyvoice3"] == {"venv": False, "weights": True}
+    assert client.get("/api/engines").get_json()["cosyvoice3"] is False
+
+    py = tmp_path / "cosyvoice" / ".venv" / "Scripts" / "python.exe"
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"")
+    assert client.get("/api/engines?detail=1").get_json()["cosyvoice3"] == {"venv": True, "weights": True}
+    assert client.get("/api/engines").get_json()["cosyvoice3"] is True

@@ -1,18 +1,74 @@
-"""Flask + SocketIO web UI for MO2 Chinese voice generation."""
+"""Unified Flask + SocketIO Web UI for Immersive Chinese Voice.
+
+Serves as the single mainline interface for human players (100% offline-capable
+browser UI) and shares the exact same `mo2_pipeline` / `voice_profiles` /
+`voice_studio` core as the Antigravity Agent CLI (`icv_ctl.py`).
+"""
 from __future__ import annotations
 
+import argparse
+import csv as _csv
+from datetime import datetime, timezone
 import json
 import logging
 import os
+import shutil
+import subprocess
+import threading
 from pathlib import Path
 
-from flask import Flask, send_from_directory, jsonify, request, send_file, abort
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from flask_socketio import SocketIO
+
+from filter_logic import BLOCKED_TEXTS, load_blocklist, should_skip_voice
+from mo2_integration.csv_sync import sync_selections_to_csv
 from mo2_integration.mo2_config import MO2Config, MO2ConfigError
-from mo2_integration.mod_scanner import scan_mod_folder
-from mo2_pipeline import get_coverage_index_cached, get_scan_all_mods_cached
-from tts_engine import DEFAULT_ENGINE, USER_FACING_ENGINES
-from utils import convert_audio_to_wav
+from mo2_integration.progress_tracker import ProgressTracker
+from mo2_integration.session_state import SessionState, SessionStatus
+from mo2_integration.user_selections import SelectionReason, UserSelections
+from mo2_pipeline import (
+    OUTPUT_MOD_NAME,
+    audition_voice_profile,
+    build_work_list,
+    delete_audition_history,
+    delete_generated_voice,
+    filter_completed,
+    get_coverage_index_cached,
+    get_scan_all_mods_cached,
+    inspect_output_qa,
+    load_audition_history,
+    load_source_map,
+    load_style_overrides,
+    load_text_overrides,
+    pack_output_archive,
+    regenerate_single_file,
+    resolve_coverage_index,
+    resolve_output_voices_coverage,
+    resolve_source_path,
+    run_generation,
+    save_text_override,
+    _lookup_3tuple_or_stem,
+)
+from tts_engine import DEFAULT_ENGINE, USER_FACING_ENGINES, resolve_hf_snapshot
+from utils import (
+    FFMPEG_EXE,
+    GenerationManifest,
+    RUNALIP_EXE,
+    convert_audio_to_wav,
+    fast_audio_duration_seconds,
+    make_voice_key,
+    split_voice_key,
+)
+from voice_profiles import VoiceProfile, VoiceProfileStore
+from voice_studio import (
+    StudioJob,
+    parse_line_table,
+    reference_from_recordings,
+    synthesize as studio_synthesize,
+)
+import whitelist_logic as _wl
+from whitelist_logic import is_in_whitelist
+from yakitori_pack import BML_FUZ_ENCODE, XWMA_ENCODE
 
 logger = logging.getLogger(__name__)
 
@@ -22,12 +78,20 @@ WEB_CONFIG_PATH = PROJECT_ROOT / "web_config.json"
 
 AUDIO_CACHE_DIR = PROJECT_ROOT / "Temp" / "audio_preview_cache"
 AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+AUDITION_DIR = PROJECT_ROOT / "Temp" / "audition"
+AUDITION_DIR.mkdir(parents=True, exist_ok=True)
 
 _allowed_preview_roots: list[Path] = []
 
 app = Flask(__name__, static_folder=str(WEB_UI_DIR), static_url_path="")
 app.config["SECRET_KEY"] = "change-me-not-exposed-locally"
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="gevent")
+socketio = SocketIO(
+    app,
+    cors_allowed_origins="*",
+    async_mode="gevent",
+    ping_timeout=120,
+    ping_interval=25,
+)
 
 
 def _load_config() -> dict:
@@ -44,75 +108,79 @@ def _save_config(cfg: dict) -> None:
 
 
 def _hf_model_present(engine_cache: Path, repo_dir_name: str) -> bool:
-    """Is a HuggingFace model present in any cache this engine might use?
+    snap_dir, _winning_home = resolve_hf_snapshot(engine_cache, repo_dir_name)
+    return snap_dir is not None
 
-    Weights live under ``<cache>/hub/models--<org>--<name>/snapshots/<rev>/``.
-    Two locations are checked because both occur in practice: tts_engine.py
-    pins HF_HOME per engine, but installs predating that pinning left their
-    weights in the default user cache. A model in either place means the engine
-    can run, so treating only one as valid would mark working engines broken.
-    """
-    candidates = [engine_cache]
-    hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        candidates.append(Path(hf_home))
-    candidates.append(Path.home() / ".cache" / "huggingface")
 
-    for cache in candidates:
-        for hub in (cache / "hub", cache):
-            snapshots = hub / repo_dir_name / "snapshots"
-            if snapshots.is_dir() and any(snapshots.iterdir()):
-                return True
-    return False
+def _run_in_native_thread(fn, *args, **kwargs):
+    """Execute blocking subprocess / GPU I/O on a real OS thread when running under
+    gevent WSGI so HTTP/SocketIO requests stay responsive during model warm-up."""
+    if app.config.get("TESTING"):
+        return fn(*args, **kwargs)
+    try:
+        import gevent
+        hub = gevent.get_hub()
+        return hub.threadpool.apply(fn, args, kwargs)
+    except Exception:
+        return fn(*args, **kwargs)
 
 
 def _engine_availability() -> dict:
-    """Which engines are actually runnable — venv present AND weights on disk.
+    """Report which local TTS engines have both their venv AND weights ready."""
+    return {name: s["venv"] and s["weights"] for name, s in _engine_status().items()}
 
-    Checking only for the venv let the UI offer an engine whose model had never
-    finished downloading; picking it then blocked for the worker's full 600s
-    ready timeout before failing with no useful message.
+
+def _engine_status() -> dict:
+    """Per-engine ``{"venv": bool, "weights": bool}``.
+
+    Kept separate so the UI can say *which* half is missing: the installer can
+    download weights fine while the engine venv failed to build, and a bare
+    "not installed" next to a full checkpoints folder is undiagnosable.
     """
     base = PROJECT_ROOT
 
     def venv(folder: str) -> bool:
         return (base / folder / ".venv" / "Scripts" / "python.exe").exists()
 
+    cosy_ckpt = base / "cosyvoice" / "checkpoints" / "Fun-CosyVoice3-0.5B"
+    cosy_weights = (
+        (cosy_ckpt / "cosyvoice3.yaml").exists()
+        or (cosy_ckpt / "llm.pt").exists()
+        or _hf_model_present(
+            base / "cosyvoice" / "hf_cache",
+            "models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512",
+        )
+    )
+
+    def status(folder: str, weights: bool) -> dict:
+        return {"venv": venv(folder), "weights": bool(weights)}
+
     return {
-        # IndexTTS2 and Fish Speech keep weights in their own checkpoints/ dir
-        # rather than the HF cache layout.
-        "indextts2": venv("index-tts") and (base / "index-tts" / "checkpoints" / "gpt.pth").exists(),
-        "fish": venv("fish-speech") and (base / "fish-speech" / "checkpoints" / "s2-pro").exists(),
-        "qwen": venv("qwen-tts") and _hf_model_present(
-            base / "qwen-tts" / "hf_cache", "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base"),
-        "voxcpm": venv("voxcpm") and _hf_model_present(
-            base / "voxcpm" / "hf_cache", "models--openbmb--VoxCPM2"),
+        "indextts2": status("index-tts", (base / "index-tts" / "checkpoints" / "gpt.pth").exists()),
+        "voxcpm": status("voxcpm", (
+            _hf_model_present(base / "voxcpm" / "hf_cache", "models--openbmb--VoxCPM2")
+            or (base / "voxcpm" / "hf_cache" / "config.json").exists()
+        )),
+        "cosyvoice3": status("cosyvoice", cosy_weights),
+        "qwen": status("qwen-tts", _hf_model_present(
+            base / "qwen-tts" / "hf_cache", "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base"
+        )),
+        "fish": status("fish-speech", (base / "fish-speech" / "checkpoints" / "s2-pro").exists()),
     }
 
 
 def _resolve_engine(cfg: dict | None = None) -> str:
-    """The engine to actually run with.
-
-    Falls back to any installed engine rather than silently using the built-in
-    default, which is how every run ended up on VoxCPM2 regardless of what the
-    UI showed.
-    """
     cfg = _load_config() if cfg is None else cfg
     available = _engine_availability()
     chosen = cfg.get("tts_engine")
     if chosen and available.get(chosen):
         return chosen
 
-    # Prefer the recommended engine, then anything else installed. The order
-    # must match what the UI dropdown advertises, or a first launch would
-    # quietly settle on an engine the user was not steered towards.
-    order = [DEFAULT_ENGINE] + [e for e in USER_FACING_ENGINES if e != DEFAULT_ENGINE]
+    order = [DEFAULT_ENGINE] + [e for e in USER_FACING_ENGINES if e != DEFAULT_ENGINE] + ["fish"]
     fallback = next((name for name in order if available.get(name)), None)
     if chosen and fallback:
-        logger.warning("Configured engine %r is not installed; using %r instead.",
-                       chosen, fallback)
+        logger.warning("Configured engine %r is not installed; using %r instead.", chosen, fallback)
     if fallback:
-        # Persist so the UI and the backend agree from here on.
         cfg["tts_engine"] = fallback
         _save_config(cfg)
         return fallback
@@ -120,135 +188,62 @@ def _resolve_engine(cfg: dict | None = None) -> str:
     return chosen or DEFAULT_ENGINE
 
 
-@app.route("/")
-def index():
-    return send_from_directory(WEB_UI_DIR, "index.html")
+def run_system_doctor() -> dict:
+    """Inspect GPU VRAM, external audio binaries, and installed engines."""
+    gpu_info = {"available": False, "name": "", "vram_total_mb": 0, "driver": ""}
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first_line = res.stdout.strip().splitlines()[0]
+            parts = [p.strip() for p in first_line.split(",")]
+            if len(parts) >= 3:
+                gpu_info = {
+                    "available": True,
+                    "name": parts[0],
+                    "vram_total_mb": int(float(parts[1])),
+                    "driver": parts[2],
+                }
+    except Exception:
+        pass
 
+    from mo2_integration.bsa_extractor import locate_bsa_tool
+    bsarch = locate_bsa_tool()
+    tools = {
+        "ffmpeg": Path(FFMPEG_EXE).exists() or shutil.which("ffmpeg") is not None,
+        "runalip": (PROJECT_ROOT / "Tools" / "Runalip" / "Runalip.exe").exists(),
+        "bsarch": bsarch.exists(),
+        "xwma_encode": XWMA_ENCODE.exists(),
+        "fuz_encode": BML_FUZ_ENCODE.exists(),
+    }
 
-@app.route("/api/config", methods=["GET"])
-def api_get_config():
-    return jsonify(_load_config())
-
-
-@app.route("/api/config", methods=["POST"])
-def api_save_config():
-    """Merge the posted keys into the stored config.
-
-    This must not overwrite: the front-end posts only the four fields it owns,
-    while install_dependencies.bat writes installed_engines. A wholesale
-    replace silently wiped that list the first time the user clicked Scan.
-    """
-    incoming = request.get_json(silent=True) or {}
-    allowed_keys = {"mo2_path", "csv_path", "tts_engine", "language",
-                    "installed_engines", "perf"}
-    cfg = _load_config()
-    cfg.update({k: v for k, v in incoming.items() if k in allowed_keys})
-    _save_config(cfg)
-    return jsonify({"ok": True})
-
-
-@app.route("/api/health")
-def api_health():
-    return jsonify({"ok": True, "service": "mo2-web-ui"})
-
-
-@app.route("/api/engines")
-def api_engines():
-    """Report which engines can actually run.
-
-    The filesystem is the source of truth. config's installed_engines only
-    records what the installer attempted, so an engine listed there whose
-    weights are missing is still reported as unavailable.
-    """
-    return jsonify(_engine_availability())
-
-
-@socketio.on("connect")
-def on_connect():
-    logger.info("Client connected")
-
-
-@socketio.on("disconnect")
-def on_disconnect():
-    logger.info("Client disconnected")
-
-
-def _build_scan_payload(mo2_path: Path, csv_path: Path) -> dict:
-    """Scan MO2 and CSV; return categorized mod list with coverage."""
-    config = MO2Config.load(mo2_path)
-    coverage = get_coverage_index_cached(csv_path)
-
-    scans = get_scan_all_mods_cached(config)
-
-    loose_audio_mods = []
-    bsa_only_mods = []
-    for scan in scans:
-        cov = coverage.coverage_for([vf.relative_path for vf in scan.loose_voice_files])
-        entry = {
-            "name": scan.name,
-            "voice_count": scan.total_voice_count,
-            "bsa_count": len(scan.bsa_files),
-            "size_bytes": scan.total_size_bytes,
-            "coverage_covered": cov.covered,
-            "coverage_total": cov.total,
-            "coverage_percent": round(cov.percent, 1),
-        }
-        if scan.has_audio:
-            loose_audio_mods.append(entry)
-        elif scan.has_bsa:
-            bsa_only_mods.append(entry)
-
-    # Vanilla BSAs — only show archives that actually exist in the game Data
-    # folder (archives.txt may list mod BSAs too, which live inside mod folders).
-    vanilla_bsas = []
-    data_dir = config.game_path / "Data"
-    for bsa_name in config.load_vanilla_archives():
-        if "voice" not in bsa_name.lower():
-            continue
-        if not (data_dir / bsa_name).exists():
-            continue
-        vanilla_bsas.append({"name": bsa_name})
+    vram = gpu_info["vram_total_mb"]
+    if vram >= 7800:
+        recommended_engine = "voxcpm"
+    elif vram >= 5500:
+        recommended_engine = "indextts2"
+    elif vram >= 3200:
+        recommended_engine = "cosyvoice3"
+    else:
+        recommended_engine = "cosyvoice3"
 
     return {
-        "vanilla_bsas": vanilla_bsas,
-        "loose_audio_mods": loose_audio_mods,
-        "bsa_only_mods": bsa_only_mods,
+        "gpu": gpu_info,
+        "tools": tools,
+        "engines": _engine_availability(),
+        "recommended_engine": recommended_engine,
     }
 
 
-@socketio.on("start_scan")
-def on_start_scan(data):
-    mo2_path = Path(data.get("mo2_path", ""))
-    csv_path = Path(data.get("csv_path", ""))
-    try:
-        payload = _build_scan_payload(mo2_path, csv_path)
-        # Allow preview of files under the MO2 mods dir and game Data dir
-        config = MO2Config.load(mo2_path)
-        register_preview_root(config.mods_dir)
-        register_preview_root(config.game_path / "Data")
-        register_preview_root(PROJECT_ROOT / "Temp" / "bsa_cache")
-    except MO2ConfigError as e:
-        socketio.emit("error", {"message": str(e), "recoverable": True})
-        return
-    except FileNotFoundError as e:
-        socketio.emit("error", {"message": str(e), "recoverable": True})
-        return
-    except Exception as e:
-        logger.exception("Scan failed")
-        socketio.emit("error", {"message": f"Scan failed: {e}", "recoverable": False})
-        return
-
-    socketio.emit("scan_result", payload)
-
-
 def register_preview_root(path: Path) -> None:
-    """Register a directory that preview requests are allowed to read from.
-    Must be called during a scan to whitelist MO2 mods + BSA extraction dirs.
-    This prevents the preview endpoint from being used to read arbitrary files.
-    """
     resolved = Path(path).resolve()
     if resolved not in _allowed_preview_roots:
         _allowed_preview_roots.append(resolved)
+
+
+register_preview_root(AUDITION_DIR)
 
 
 def _is_allowed_preview_path(target: Path) -> bool:
@@ -262,14 +257,172 @@ def _is_allowed_preview_path(target: Path) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# HTTP REST Endpoints
+# ---------------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    return send_from_directory(WEB_UI_DIR, "index.html")
+
+
+@app.route("/api/config", methods=["GET"])
+def api_get_config():
+    return jsonify(_load_config())
+
+
+@app.route("/api/config", methods=["POST"])
+def api_save_config():
+    incoming = request.get_json(silent=True) or {}
+    allowed_keys = {
+        "mo2_path", "csv_path", "tts_engine", "language",
+        "installed_engines", "perf",
+    }
+    cfg = _load_config()
+    cfg.update({k: v for k, v in incoming.items() if k in allowed_keys})
+    _save_config(cfg)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/health")
+def api_health():
+    return jsonify({"ok": True, "service": "mo2-web-ui"})
+
+
+@app.route("/api/engines")
+def api_engines():
+    if request.args.get("detail"):
+        return jsonify(_engine_status())
+    return jsonify(_engine_availability())
+
+
+@app.route("/api/doctor")
+def api_doctor():
+    return jsonify(run_system_doctor())
+
+
+def _detect_mo2_instances() -> list[dict]:
+    """Quickly scan common Windows locations for MO2 instances containing `ModOrganizer.ini`."""
+    found: list[dict] = []
+    seen: set[str] = set()
+
+    def _check_dir(cand: Path) -> None:
+        try:
+            ini = cand / "ModOrganizer.ini"
+            if not ini.is_file():
+                return
+            key = str(cand.resolve()).lower()
+            if key in seen:
+                return
+            seen.add(key)
+            mods_cnt = 0
+            mods_dir = cand / "mods"
+            if mods_dir.is_dir():
+                try:
+                    with os.scandir(str(mods_dir)) as it:
+                        mods_cnt = sum(1 for e in it if e.is_dir(follow_symlinks=False))
+                except OSError:
+                    pass
+            found.append({"path": str(cand), "name": cand.name, "mod_count": mods_cnt})
+        except OSError:
+            pass
+
+    # 1. Previously configured path first
+    cfg_mo2 = (_load_config().get("mo2_path") or "").strip()
+    if cfg_mo2:
+        _check_dir(Path(cfg_mo2))
+
+    # 2. LocalAppData\ModOrganizer\*
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        mo_root = Path(local_app) / "ModOrganizer"
+        if mo_root.is_dir():
+            try:
+                for sub in mo_root.iterdir():
+                    if sub.is_dir():
+                        _check_dir(sub)
+            except OSError:
+                pass
+
+    # 3. Shallow 2-level probe across common Skyrim drive roots (bounded to ~30ms)
+    hints = ("mo2", "skyrim", "modorganizer", "astral", "fox", "nolvus", "wabbajack")
+    for drive in ("C", "D", "E", "F", "G", "H"):
+        root = Path(f"{drive}:\\")
+        if not root.is_dir():
+            continue
+        try:
+            with os.scandir(str(root)) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    low = entry.name.lower()
+                    if not any(h in low for h in hints):
+                        continue
+                    p = Path(entry.path)
+                    _check_dir(p)
+                    try:
+                        with os.scandir(entry.path) as sub_it:
+                            for sub in sub_it:
+                                if sub.is_dir(follow_symlinks=False):
+                                    sp = Path(sub.path)
+                                    _check_dir(sp)
+                                    # 3rd level only for `<Pack>\SKYRIM SE\MO2`
+                                    if any(h in sub.name.lower() for h in ("skyrim", "mo2")):
+                                        _check_dir(sp / "MO2")
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+
+    return found
+
+
+@app.route("/api/detect_mo2")
+def api_detect_mo2():
+    instances = _run_in_native_thread(_detect_mo2_instances)
+    return jsonify({"ok": True, "instances": instances})
+
+
+@app.route("/api/output_plugins")
+def api_output_plugins():
+    """List plugin folders already generated in `ChineseVoicePack_Auto/sound/voice/`."""
+    mo2_path = (request.args.get("mo2_path") or "").strip()
+    if not mo2_path:
+        return jsonify({"ok": True, "plugins": []})
+    voice_root = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME / "sound" / "voice"
+    if not voice_root.is_dir():
+        return jsonify({"ok": True, "plugins": []})
+    plugins = []
+    try:
+        for pdir in sorted(voice_root.iterdir(), key=lambda p: p.name.lower()):
+            if not pdir.is_dir():
+                continue
+            count = sum(1 for _ in pdir.rglob("*.fuz"))
+            if count > 0:
+                plugins.append({"name": pdir.name, "count": count})
+    except OSError:
+        pass
+    return jsonify({"ok": True, "plugins": plugins})
+
+
+@app.route("/api/text_override", methods=["POST"])
+def api_text_override():
+    """Save a pre-generation or post-generation Chinese text override for a single line."""
+    body = request.get_json(silent=True) or {}
+    mo2_path = (body.get("mo2_path") or "").strip()
+    plugin = (body.get("plugin") or "").strip()
+    voice_type = (body.get("voice_type") or "").strip()
+    stem = (body.get("stem") or "").strip()
+    text = (body.get("text") or "").strip()
+    if not mo2_path or not stem or not text:
+        return jsonify({"ok": False, "message": "Missing mo2_path, stem, or text"}), 400
+    output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
+    save_text_override(output_dir, stem, text, plugin=plugin, voice_type=voice_type)
+    return jsonify({"ok": True, "key": make_voice_key(plugin, voice_type, stem), "text": text})
+
+
 @app.route("/api/preview")
 def api_preview_audio():
-    """Stream a decoded WAV preview of a voice file.
-
-    Query params:
-      path = absolute path to source audio (.fuz/.xwm/.wav), MUST be under
-             a registered preview root.
-    """
     src = request.args.get("path", "")
     if not src:
         abort(400, "missing path")
@@ -279,7 +432,11 @@ def api_preview_audio():
     if not _is_allowed_preview_path(src_path):
         abort(403, "path not in allowed roots")
 
-    cache_name = f"preview_{abs(hash(str(src_path.resolve())))}.wav"
+    if src_path.suffix.lower() == ".wav":
+        return send_file(src_path, mimetype="audio/wav")
+
+    stat = src_path.stat()
+    cache_name = f"preview_{abs(hash((str(src_path.resolve()), stat.st_mtime_ns, stat.st_size)))}.wav"
     cache_path = AUDIO_CACHE_DIR / cache_name
     if not cache_path.exists():
         if not convert_audio_to_wav(src_path, cache_path, temp_dir=AUDIO_CACHE_DIR):
@@ -287,18 +444,351 @@ def api_preview_audio():
     return send_file(cache_path, mimetype="audio/wav")
 
 
-import threading
-from mo2_pipeline import build_work_list, run_generation, filter_completed, OUTPUT_MOD_NAME
-from mo2_integration.user_selections import UserSelections, SelectionReason
-from mo2_integration.session_state import SessionState, SessionStatus
-from mo2_integration.progress_tracker import ProgressTracker
+@app.route("/api/profiles", methods=["GET"])
+def api_get_profiles():
+    mo2_path = request.args.get("mo2_path", "").strip()
+    if not mo2_path:
+        abort(400, "missing mo2_path")
+    store = VoiceProfileStore.load(Path(mo2_path) / "mods" / OUTPUT_MOD_NAME)
+    return jsonify({
+        "default": store.default_profile.to_dict(),
+        "profiles": {k: v.to_dict() for k, v in store.profiles.items()},
+        "pronunciation_overrides": store.pronunciation_overrides,
+    })
 
-# Shared state for the active generation run
+
+@app.route("/api/profiles", methods=["POST"])
+def api_save_profile():
+    body = request.get_json(silent=True) or {}
+    mo2_path = (body.get("mo2_path") or "").strip()
+    if not mo2_path:
+        abort(400, "missing mo2_path")
+    plugin = (body.get("plugin") or "").strip()
+    voice_type = (body.get("voice_type") or "").strip()
+    prof_dict = body.get("profile") or {}
+
+    output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
+    store = VoiceProfileStore.load(output_dir)
+    prof = VoiceProfile.from_dict(prof_dict)
+    if body.get("is_default") or (not plugin and not voice_type):
+        store.default_profile = prof
+    else:
+        store.set_profile(plugin, voice_type, prof)
+    if "pronunciation_overrides" in body and isinstance(body["pronunciation_overrides"], dict):
+        store.pronunciation_overrides = {
+            str(k): str(v) for k, v in body["pronunciation_overrides"].items() if k
+        }
+    store.save()
+    return jsonify({"ok": True, "profile": prof.to_dict()})
+
+
+@app.route("/api/audition", methods=["POST"])
+def api_audition():
+    body = request.get_json(silent=True) or {}
+    mo2_path = (body.get("mo2_path") or "").strip()
+    source_path = (body.get("source_path") or "").strip()
+    text = (body.get("text") or "").strip()
+    plugin = (body.get("plugin") or "").strip()
+    voice_type = (body.get("voice_type") or "").strip()
+    candidate_paths = [Path(p) for p in (body.get("candidate_sources") or []) if p]
+
+    if not mo2_path or not source_path or not text:
+        return jsonify({"ok": False, "message": "Missing mo2_path, source_path, or text"}), 400
+
+    src_p = Path(source_path)
+    register_preview_root(src_p.parent)
+    output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
+    prof = VoiceProfile.from_dict(body.get("profile") or {})
+    engine_name = _resolve_engine()
+
+    try:
+        result = _run_in_native_thread(
+            audition_voice_profile,
+            source_path=src_p,
+            text=text,
+            plugin=plugin,
+            voice_type=voice_type,
+            output_mod_dir=output_dir,
+            profile=prof,
+            engine_name=engine_name,
+            candidate_sources=candidate_paths or None,
+            audition_dir=AUDITION_DIR,
+            tag=f"{voice_type}_{int(datetime.now().timestamp() * 1000) % 10000000}",
+        )
+        register_preview_root(AUDITION_DIR)
+        return jsonify(result)
+    except Exception as exc:
+        logger.exception("Audition failed")
+        return jsonify({"ok": False, "message": str(exc)}), 500
+
+
+@app.route("/api/audition_history", methods=["GET"])
+def api_get_audition_history():
+    plugin = (request.args.get("plugin") or "").strip()
+    voice_type = (request.args.get("voice_type") or "").strip()
+    takes = load_audition_history(AUDITION_DIR, plugin=plugin, voice_type=voice_type)
+    register_preview_root(AUDITION_DIR)
+    for t_rec in takes:
+        orig_p = t_rec.get("original_wav")
+        if orig_p:
+            try:
+                register_preview_root(Path(orig_p).parent)
+            except Exception:
+                pass
+    return jsonify({"ok": True, "takes": takes})
+
+
+@app.route("/api/audition_history", methods=["DELETE"])
+def api_delete_audition_history():
+    body = request.get_json(silent=True) or {}
+    plugin = (body.get("plugin") or "").strip()
+    voice_type = (body.get("voice_type") or "").strip()
+    take_id = (body.get("take_id") or "").strip()
+    removed = delete_audition_history(
+        AUDITION_DIR,
+        plugin=plugin,
+        voice_type=voice_type,
+        take_id=take_id,
+    )
+    return jsonify({"ok": True, "removed": removed})
+
+
+@app.route("/api/qa", methods=["GET"])
+def api_qa():
+    mo2_path = (request.args.get("mo2_path") or "").strip()
+    csv_path = (request.args.get("csv_path") or "").strip()
+    decode_stats = request.args.get("decode") == "1"
+    if not mo2_path:
+        abort(400, "missing mo2_path")
+    output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
+    items = _run_in_native_thread(
+        inspect_output_qa,
+        output_dir,
+        mo2_path=mo2_path,
+        csv_path=csv_path or None,
+        decode_audio_stats=decode_stats,
+        limit=300,
+    )
+    return jsonify({"ok": True, "items": items})
+
+
+@app.route("/api/pack_archive", methods=["POST"])
+def api_pack_archive():
+    body = request.get_json(silent=True) or {}
+    mo2_path = (body.get("mo2_path") or "").strip()
+    archive_name = (body.get("archive_name") or "").strip()
+    plugins = body.get("plugins") or None
+    if not mo2_path:
+        return jsonify({"ok": False, "message": "Missing mo2_path"}), 400
+    output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
+    target = (PROJECT_ROOT / "Output_CN" / archive_name) if archive_name else None
+    try:
+        built = _run_in_native_thread(pack_output_archive, output_dir, archive_path=target, plugins=plugins)
+        return jsonify({"ok": True, "archive_path": str(built)})
+    except Exception as exc:
+        logger.exception("Archive packing failed")
+        return jsonify({"ok": False, "message": str(exc)}), 500
+
+
+@app.route("/api/studio/synthesize", methods=["POST"])
+def api_studio_synthesize():
+    body = request.get_json(silent=True) or {}
+    lines_raw = body.get("lines_text") or ""
+    plugin = (body.get("plugin") or "").strip()
+    voice_type = (body.get("voice_type") or "").strip()
+    ref_path_raw = (body.get("reference_path") or "").strip()
+    output_dir_raw = (body.get("output_dir") or "").strip()
+    engine_name = (body.get("engine") or "").strip() or _resolve_engine()
+    speed = float(body.get("speed") or 1.0)
+
+    if not plugin or not voice_type or not ref_path_raw or not output_dir_raw:
+        return jsonify({"ok": False, "message": "请填写完整的插件名、语音类型、参考音频路径和输出目录"}), 400
+
+    lines, parse_errors = parse_line_table(lines_raw)
+    if parse_errors:
+        return jsonify({"ok": False, "message": "\n".join(parse_errors)}), 400
+    if not lines:
+        return jsonify({"ok": False, "message": "未解析到有效台词行"}), 400
+
+    ref_p = Path(ref_path_raw)
+    if ref_p.is_dir():
+        pooled = AUDITION_DIR / f"studio_bank_{voice_type}.wav"
+        built_ref = reference_from_recordings([ref_p], pooled)
+        if not built_ref:
+            return jsonify({"ok": False, "message": f"目录中未找到可用参考音频: {ref_p}"}), 400
+        ref_p = built_ref
+    elif not ref_p.is_file():
+        return jsonify({"ok": False, "message": f"参考音频文件不存在: {ref_p}"}), 400
+
+    out_dir = Path(output_dir_raw)
+    try:
+        job = StudioJob(
+            lines=lines,
+            plugin=plugin,
+            voice_type=voice_type,
+            reference=ref_p,
+            output_dir=out_dir,
+            engine_name=engine_name,
+            speed=speed,
+        )
+        results = _run_in_native_thread(studio_synthesize, job)
+        register_preview_root(out_dir)
+        return jsonify({
+            "ok": True,
+            "succeeded": sum(1 for r in results if r.ok),
+            "total": len(results),
+            "output_dir": str(out_dir),
+            "results": [
+                {"file_name": r.file_name, "text": r.text, "ok": r.ok, "fuz": str(r.fuz or ""), "error": r.error}
+                for r in results
+            ],
+        })
+    except Exception as exc:
+        logger.exception("Voice Studio synthesis failed")
+        return jsonify({"ok": False, "message": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Socket.IO Interactive Wizard Events
+# ---------------------------------------------------------------------------
+
 _active_session: dict = {
-    "state": None,            # SessionState
+    "state": None,
     "pause_requested": False,
     "thread": None,
 }
+
+
+@socketio.on("connect")
+def on_connect():
+    logger.info("Client connected")
+
+
+@socketio.on("disconnect")
+def on_disconnect():
+    logger.info("Client disconnected")
+
+
+def _count_existing_voiced_relpaths(mo2_path: Path) -> set[str]:
+    """Fast `os.scandir` scan of already-generated `.fuz` files in `ChineseVoicePack_Auto`."""
+    voice_root = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME / "sound" / "voice"
+    if not voice_root.is_dir():
+        return set()
+    existing: set[str] = set()
+    stack: list[tuple[str, str]] = [(str(voice_root), "sound/voice")]
+    while stack:
+        cur_dir, cur_rel = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, f"{cur_rel}/{entry.name.lower()}"))
+                        elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".fuz"):
+                            stem_l = entry.name[:-4].lower()
+                            existing.add(f"{cur_rel}/{stem_l}")
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return existing
+
+
+def _build_scan_payload(mo2_path: Path, csv_path_raw: str | Path | None) -> dict:
+    """Scan MO2 mods (loose voices, BSAs, DBVO, FX) and compute Chinese coverage
+    from LazyVoiceFinder CSV and/or direct ESP/ILSTRINGS parsing!
+    """
+    config = MO2Config.load(mo2_path)
+    scans = get_scan_all_mods_cached(config)
+
+    all_loose_rels = [vf.relative_path for s in scans for vf in s.loose_voice_files]
+    # Step 1/2 scan only needs Chinese coverage counts; defer English backup/zip parsing until synthesis
+    coverage, _combat = resolve_coverage_index(
+        config, csv_path_raw, scans, all_loose_rels, include_english_fallback=False
+    )
+    existing_voiced = _count_existing_voiced_relpaths(mo2_path)
+
+    loose_audio_mods = []
+    bsa_only_mods = []
+    dbvo_mods = []
+    fx_mods = []
+
+    for scan in scans:
+        cov = coverage.coverage_for([vf.relative_path for vf in scan.loose_voice_files])
+        voiced_cnt = 0
+        if existing_voiced and scan.loose_voice_files:
+            for vf in scan.loose_voice_files:
+                norm_no_ext = vf.relative_path.with_suffix("").as_posix().lower()
+                if norm_no_ext in existing_voiced:
+                    voiced_cnt += 1
+        entry = {
+            "name": scan.name,
+            "voice_count": scan.total_voice_count,
+            "bsa_count": len(scan.bsa_files),
+            "size_bytes": scan.total_size_bytes,
+            "coverage_covered": cov.covered,
+            "coverage_total": cov.total,
+            "coverage_percent": round(cov.percent, 1),
+            "voiced_count": voiced_cnt,
+        }
+        if scan.has_audio:
+            loose_audio_mods.append(entry)
+        elif scan.has_bsa:
+            bsa_only_mods.append(entry)
+
+        if scan.has_dbvo:
+            dbvo_mods.append({
+                "name": scan.name,
+                "voice_count": len(scan.dbvo_audio_files),
+                "json_count": len(scan.dbvo_json_files),
+            })
+        if scan.has_fx:
+            fx_mods.append({
+                "name": scan.name,
+                "voice_count": len(scan.fx_audio_files),
+            })
+
+    vanilla_bsas = []
+    data_dir = config.game_path / "Data"
+    for bsa_name in config.load_vanilla_archives():
+        if "voice" not in bsa_name.lower():
+            continue
+        if not (data_dir / bsa_name).exists():
+            continue
+        vanilla_bsas.append({"name": bsa_name})
+
+    return {
+        "vanilla_bsas": vanilla_bsas,
+        "loose_audio_mods": loose_audio_mods,
+        "bsa_only_mods": bsa_only_mods,
+        "dbvo_mods": dbvo_mods,
+        "fx_mods": fx_mods,
+        "esp_mode": not bool(csv_path_raw and str(csv_path_raw).strip()),
+    }
+
+
+@socketio.on("start_scan")
+def on_start_scan(data):
+    mo2_path = Path(data.get("mo2_path", ""))
+    csv_raw = (data.get("csv_path") or "").strip()
+    try:
+        payload = _run_in_native_thread(_build_scan_payload, mo2_path, csv_raw or None)
+        config = MO2Config.load(mo2_path)
+        register_preview_root(config.mods_dir)
+        register_preview_root(config.game_path / "Data")
+        register_preview_root(PROJECT_ROOT / "Temp" / "bsa_cache")
+    except MO2ConfigError as exc:
+        socketio.emit("error", {"message": str(exc), "recoverable": True})
+        return
+    except FileNotFoundError as exc:
+        socketio.emit("error", {"message": str(exc), "recoverable": True})
+        return
+    except Exception as exc:
+        logger.exception("Scan failed")
+        socketio.emit("error", {"message": f"Scan failed: {exc}", "recoverable": False})
+        return
+
+    socketio.emit("scan_result", payload)
 
 
 @socketio.on("build_voice_list")
@@ -306,58 +796,67 @@ def on_build_voice_list(data):
     """Return the per-file list for Step 3 after mod selection."""
     try:
         mo2_path = Path(data["mo2_path"])
-        csv_path = Path(data["csv_path"])
+        csv_raw = (data.get("csv_path") or "").strip() or None
         selected_mods = data.get("selected_mod_names", [])
         vanilla_bsas = data.get("selected_vanilla_bsas", [])
         bsa_mods = data.get("selected_bsa_mod_names", [])
+        dbvo_mods = data.get("selected_dbvo_mod_names", [])
+        fx_mods = data.get("selected_fx_mod_names", [])
 
-        output_dir = Path(data["mo2_path"]) / "mods" / OUTPUT_MOD_NAME
+        output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
         selections_path = output_dir / "user_selections.json"
         user_sel = UserSelections.load_or_create(selections_path)
 
-        work = build_work_list(
+        work = _run_in_native_thread(
+            build_work_list,
             mo2_root=mo2_path,
-            csv_path=csv_path,
+            csv_path=csv_raw,
             selected_mod_names=selected_mods,
             selected_vanilla_bsas=vanilla_bsas,
             selected_bsa_mod_names=bsa_mods,
-            user_selections=None,  # include skipped-by-user items too, so UI can show them
-            apply_legacy_filter=False,  # surface filter status per-item below; don't drop rows
+            selected_dbvo_mod_names=dbvo_mods,
+            selected_fx_mod_names=fx_mods,
+            user_selections=None,
+            apply_legacy_filter=False,
         )
 
-        # Compute per-item filter status so the Review UI can show what would
-        # be auto-skipped at generation time.
         try:
-            from filter_logic import should_skip_voice, BLOCKED_TEXTS, load_blocklist
-            from whitelist_logic import is_in_whitelist
-            import whitelist_logic as _wl
-            BLOCKED_TEXTS.clear(); load_blocklist()
-            _wl._WHITELIST_DATA = None; _wl.load_whitelist()
+            BLOCKED_TEXTS.clear()
+            load_blocklist()
+            _wl._WHITELIST_DATA = None
+            _wl.load_whitelist()
+            has_filter = True
         except Exception:
-            should_skip_voice = None
-            is_in_whitelist = None
+            has_filter = False
 
         items = []
         for w in work:
-            is_skipped = user_sel.is_skipped(w.stem)
-            is_forced = user_sel.is_force_generated(w.stem)
+            is_skipped = user_sel.is_skipped(w.stem, voice_type=w.voice_type, plugin=w.plugin)
+            is_forced = user_sel.is_force_generated(w.stem, voice_type=w.voice_type, plugin=w.plugin)
             filter_skipped = False
             filter_reason = ""
             whitelisted = False
-            if should_skip_voice and is_in_whitelist:
+            if has_filter and w.kind == "voice":
                 whitelisted = is_in_whitelist(w.stem, w.voice_type, w.plugin)
                 if not whitelisted:
                     skip, reason, _ = should_skip_voice(
-                        file_name=w.stem, raw_text=w.chinese_text,
-                        voice_type=w.voice_type, dialogue_2=w.chinese_text,
+                        file_name=w.stem,
+                        raw_text=w.raw_chinese_text or w.chinese_text,
+                        voice_type=w.voice_type,
+                        dialogue_2=w.chinese_text,
                     )
                     filter_skipped = bool(skip)
                     filter_reason = reason or ""
             items.append({
+                "key": w.key,
                 "stem": w.stem,
                 "voice_type": w.voice_type,
                 "plugin": w.plugin,
+                "kind": w.kind,
                 "chinese_text": w.chinese_text,
+                "raw_chinese_text": w.raw_chinese_text,
+                "english_text": w.english_text,
+                "stage_notes": w.stage_notes,
                 "source_path": str(w.source_path),
                 "source_mod": w.source_mod,
                 "skipped": is_skipped,
@@ -367,9 +866,9 @@ def on_build_voice_list(data):
                 "whitelisted": whitelisted,
             })
         socketio.emit("voice_list", {"items": items})
-    except Exception as e:
+    except Exception as exc:
         logger.exception("build_voice_list failed")
-        socketio.emit("error", {"message": str(e), "recoverable": True})
+        socketio.emit("error", {"message": str(exc), "recoverable": True})
 
 
 @socketio.on("start_process")
@@ -381,18 +880,19 @@ def on_start_process(data):
 
     try:
         mo2_path = Path(data["mo2_path"])
-        csv_path = Path(data["csv_path"])
+        csv_raw = (data.get("csv_path") or "").strip() or None
         selected_mods = data.get("selected_mod_names", [])
         vanilla_bsas = data.get("selected_vanilla_bsas", [])
         bsa_mods = data.get("selected_bsa_mod_names", [])
-        per_file_selections = data.get("per_file_selections", {})  # stem -> "skip"|"force"|"default"
-    except KeyError as e:
-        socketio.emit("error", {"message": f"missing field: {e}", "recoverable": True})
+        dbvo_mods = data.get("selected_dbvo_mod_names", [])
+        fx_mods = data.get("selected_fx_mod_names", [])
+        per_file_selections = data.get("per_file_selections", {})
+    except KeyError as exc:
+        socketio.emit("error", {"message": f"missing field: {exc}", "recoverable": True})
         return
 
     saved: SessionState | None = None
     if data.get("resume"):
-        # Load saved selections from session state instead of UI inputs.
         saved = SessionState.load(mo2_path / "mods" / OUTPUT_MOD_NAME / "_session_state.json")
         if saved:
             selected_mods = saved.selected_mods
@@ -403,61 +903,58 @@ def on_start_process(data):
     state_path = output_dir / "_session_state.json"
 
     user_sel = UserSelections.load_or_create(selections_path)
-    # Apply UI overrides
-    for stem, verdict in per_file_selections.items():
+    for raw_key, verdict in per_file_selections.items():
+        p, vt, bare_stem = split_voice_key(raw_key) if "/" in raw_key else ("", "", raw_key)
         if verdict == "skip":
-            user_sel.mark_skip(stem, voice_type="", plugin="", reason=SelectionReason.USER)
+            user_sel.mark_skip(bare_stem, voice_type=vt, plugin=p, reason=SelectionReason.USER)
         elif verdict == "force":
-            user_sel.mark_force_generate(stem, voice_type="", plugin="", reason=SelectionReason.USER)
+            user_sel.mark_force_generate(bare_stem, voice_type=vt, plugin=p, reason=SelectionReason.USER)
         else:
-            user_sel.clear(stem)
+            user_sel.clear(bare_stem, voice_type=vt, plugin=p)
     user_sel.save()
-    # Sync to CLI-compatible CSVs so pipeline.py workflow stays consistent
+
     try:
-        from mo2_integration.csv_sync import sync_selections_to_csv
         sync_selections_to_csv(
             user_sel,
             special_csv=PROJECT_ROOT / "Output_CN" / "Special.csv",
             whitelist_csv=PROJECT_ROOT / "Input" / "Whitelist.csv",
         )
-    except Exception as e:
-        logger.warning(f"CSV sync failed (non-fatal): {e}")
+    except Exception as exc:
+        logger.warning("CSV sync failed (non-fatal): %s", exc)
 
-    work = build_work_list(
-        mo2_root=mo2_path, csv_path=csv_path,
+    work = _run_in_native_thread(
+        build_work_list,
+        mo2_root=mo2_path,
+        csv_path=csv_raw,
         selected_mod_names=selected_mods,
         selected_vanilla_bsas=vanilla_bsas,
         selected_bsa_mod_names=bsa_mods,
+        selected_dbvo_mod_names=dbvo_mods,
+        selected_fx_mod_names=fx_mods,
         user_selections=user_sel,
     )
 
     engine_name = _resolve_engine()
     perf = _load_config().get("perf")
 
-    # Drop everything that is already generated. Without this the work list is
-    # rebuilt in full on every start and the whole mod gets re-synthesised.
-    todo, skipped_existing = filter_completed(work, output_dir,
-                                             engine_name=engine_name, perf=perf)
+    todo, skipped_existing = filter_completed(
+        work, output_dir, engine_name=engine_name, perf=perf
+    )
 
-    # On resume, keep the original session's totals so the user sees
-    # "3400 / 5000 done", not "0 / 1600 remaining".
     completed_files = list(saved.completed_files) if saved else []
-    all_stems = saved.work_list if saved else [w.stem for w in work]
-    started_at = saved.started_at if saved else \
-        __import__("datetime").datetime.utcnow().isoformat()
+    all_keys = saved.work_list if saved else [w.key for w in work]
+    started_at = saved.started_at if saved else datetime.now(timezone.utc).isoformat()
 
-    # Files finished by an earlier session that this one is skipping still
-    # count as done for progress purposes.
-    already_done = {w.stem for w in work} - {w.stem for w in todo}
-    for stem in already_done:
-        if stem not in completed_files:
-            completed_files.append(stem)
+    already_done = {w.key for w in work} - {w.key for w in todo}
+    for done_key in already_done:
+        if done_key not in completed_files:
+            completed_files.append(done_key)
 
     session = SessionState(
         path=state_path,
         status=SessionStatus.IN_PROGRESS,
         phase="prepare",
-        work_list=all_stems,
+        work_list=all_keys,
         completed_files=completed_files,
         selected_mods=selected_mods,
         started_at=started_at,
@@ -468,7 +965,7 @@ def on_start_process(data):
     _active_session["pause_requested"] = False
 
     socketio.emit("work_planned", {
-        "total": len(all_stems),
+        "total": len(all_keys),
         "todo": len(todo),
         "skipped_existing": skipped_existing,
         "engine": engine_name,
@@ -478,7 +975,7 @@ def on_start_process(data):
 
     def progress_cb(file_name: str, voice_type: str, plugin: str):
         tracker.advance(file_name, voice_type, plugin)
-        session.mark_complete(file_name)
+        session.mark_complete(make_voice_key(plugin, voice_type, file_name))
         session.save()
         socketio.emit("progress", {
             "phase": session.phase,
@@ -508,8 +1005,10 @@ def on_start_process(data):
             )
             if summary["paused"]:
                 session.pause()
-                socketio.emit("paused", {"completed": len(session.completed_files),
-                                         "total": len(session.work_list)})
+                socketio.emit("paused", {
+                    "completed": len(session.completed_files),
+                    "total": len(session.work_list),
+                })
             else:
                 session.status = SessionStatus.COMPLETED
                 session.save()
@@ -521,9 +1020,9 @@ def on_start_process(data):
                     "output_dir": str(output_dir),
                 })
                 session.delete()
-        except Exception as e:
+        except Exception as exc:
             logger.exception("Generation worker crashed")
-            socketio.emit("error", {"message": str(e), "recoverable": False})
+            socketio.emit("error", {"message": str(exc), "recoverable": False})
 
     thread = threading.Thread(target=worker, daemon=True)
     _active_session["thread"] = thread
@@ -538,132 +1037,174 @@ def on_pause():
 
 @socketio.on("cancel")
 def on_cancel():
-    """Stop work and delete session state."""
-    _active_session["pause_requested"] = True  # force worker to exit
+    _active_session["pause_requested"] = True
     state: SessionState | None = _active_session.get("state")
     if state is not None:
         state.delete()
     socketio.emit("cancelled", {})
 
 
+def _collect_preview_items(mo2_path: Path, csv_path_raw: str) -> dict:
+    """Gather already-generated `.fuz` entries with Direct-ESP/manifest text & true audio durations."""
+    output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
+    voice_root = output_dir / "sound" / "voice"
+
+    if not voice_root.exists():
+        return {
+            "items": [],
+            "output_dir": str(output_dir),
+            "message": f"No generated voices found at {voice_root}.",
+        }
+
+    source_map = load_source_map(output_dir)
+    text_overrides = load_text_overrides(output_dir)
+    style_overrides = load_style_overrides(output_dir)
+    manifest = GenerationManifest(manifest_path=output_dir / "generation_manifest.json")
+
+    for src in source_map.values():
+        try:
+            register_preview_root(Path(src).parent)
+        except Exception:
+            pass
+
+    fuz_entries: list[tuple[Path, Path, str, str, str, str]] = []
+    needs_coverage = False
+    for fuz_path in voice_root.rglob("*.fuz"):
+        rel = fuz_path.relative_to(voice_root)
+        parts = rel.parts
+        if len(parts) < 3:
+            continue
+        plugin, voice_type, stem = parts[0], parts[1], fuz_path.stem
+        key = make_voice_key(plugin, voice_type, stem)
+        fuz_entries.append((fuz_path, rel, plugin, voice_type, stem, key))
+        if (
+            _lookup_3tuple_or_stem(text_overrides, plugin, voice_type, stem) is None
+            and not manifest.get_text(key)
+        ):
+            needs_coverage = True
+
+    coverage = None
+    if needs_coverage:
+        coverage = resolve_output_voices_coverage(
+            mo2_path,
+            csv_path_raw or None,
+            [Path("sound/voice") / rel for _, rel, _, _, _, _ in fuz_entries],
+        )
+
+    items = []
+    backfilled_any = False
+    for fuz_path, _rel, plugin, voice_type, stem, key in fuz_entries:
+        override_val = _lookup_3tuple_or_stem(text_overrides, plugin, voice_type, stem)
+        manifest_val = manifest.get_text(key)
+        cov_val = (
+            coverage.get_chinese(stem, plugin=plugin, voice_type=voice_type)
+            if (coverage and override_val is None and not manifest_val)
+            else None
+        )
+        if cov_val and not manifest_val:
+            if manifest.backfill_text(key, cov_val):
+                backfilled_any = True
+        chinese_text = override_val or manifest_val or cov_val or ""
+        orig_path = resolve_source_path(source_map, plugin, voice_type, stem)
+
+        # True RIFF/FUZE playback duration check (zero FFmpeg cost, immune to WAV-vs-FUZ compression ratio)
+        fuz_bytes = fuz_path.stat().st_size
+        gen_dur = fast_audio_duration_seconds(fuz_path)
+        orig_dur = (
+            fast_audio_duration_seconds(orig_path)
+            if (orig_path and Path(orig_path).exists())
+            else None
+        )
+        suspicion = 0.0
+        qa_flags: list[str] = []
+        if fuz_bytes < 900 or (gen_dur is not None and gen_dur < 0.22):
+            suspicion += 50.0
+            qa_flags.append("文件极小")
+        if gen_dur is not None and orig_dur is not None and orig_dur >= 1.0:
+            ratio = gen_dur / orig_dur
+            if ratio > 2.8 or ratio < 0.25:
+                suspicion += min(40.0, abs(ratio - 1.0) * 15.0)
+                qa_flags.append(f"时长比 {ratio:.1f}x")
+
+        items.append({
+            "key": key,
+            "stem": stem,
+            "voice_type": voice_type,
+            "plugin": plugin,
+            "chinese_text": chinese_text,
+            "source_path": str(fuz_path),
+            "original_path": orig_path,
+            "gen_duration": gen_dur,
+            "orig_duration": orig_dur,
+            "has_override": override_val is not None or key in style_overrides,
+            "style_override": style_overrides.get(key),
+            "suspicion_score": round(suspicion, 1),
+            "qa_flags": qa_flags,
+        })
+
+    if backfilled_any:
+        manifest.save()
+
+    items.sort(key=lambda x: (x["plugin"], x["voice_type"], x["stem"]))
+    register_preview_root(voice_root)
+    return {
+        "items": items,
+        "output_dir": str(output_dir),
+    }
+
+
 @socketio.on("load_output_voices")
 def on_load_output_voices(data):
-    """List already-generated voice files in the output mod for preview.
-
-    Works whenever {mo2}/mods/ChineseVoicePack_Auto/sound/voice/ exists, even
-    after web UI restart — no scan or generation required.
-    """
+    """List already-generated voice files with QA suspicion scores & 3-tuple keys."""
     try:
         mo2_path = Path(data.get("mo2_path", ""))
-        csv_path_raw = data.get("csv_path", "")
-        output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
-        voice_root = output_dir / "sound" / "voice"
-
-        if not voice_root.exists():
-            socketio.emit("output_voices", {
-                "items": [],
-                "output_dir": str(output_dir),
-                "message": f"No generated voices found at {voice_root}.",
-            })
-            return
-
-        coverage = None
-        if csv_path_raw:
-            csv_path = Path(csv_path_raw)
-            if csv_path.exists():
-                try:
-                    coverage = get_coverage_index_cached(csv_path)
-                except Exception as e:
-                    logger.warning(f"CSV load failed for preview: {e}")
-
-        from mo2_pipeline import load_source_map, load_text_overrides
-        source_map = load_source_map(output_dir)
-        text_overrides = load_text_overrides(output_dir)
-
-        # Register every distinct directory referenced in source_map so the
-        # /api/preview endpoint can stream original audio.
-        for src in source_map.values():
-            try:
-                register_preview_root(Path(src).parent)
-            except Exception:
-                pass
-
-        items = []
-        for fuz_path in voice_root.rglob("*.fuz"):
-            rel = fuz_path.relative_to(voice_root)
-            parts = rel.parts
-            if len(parts) < 3:
-                continue  # malformed: expect plugin/voice_type/file.fuz
-            plugin = parts[0]
-            voice_type = parts[1]
-            stem = fuz_path.stem
-            chinese_text = (
-                text_overrides.get(stem)
-                or (coverage.get_chinese(stem) if coverage else None)
-                or ""
-            )
-            items.append({
-                "stem": stem,
-                "voice_type": voice_type,
-                "plugin": plugin,
-                "chinese_text": chinese_text,
-                "source_path": str(fuz_path),
-                "original_path": source_map.get(stem, ""),
-                "has_override": stem in text_overrides,
-            })
-        items.sort(key=lambda x: (x["plugin"], x["voice_type"], x["stem"]))
-
-        register_preview_root(voice_root)
-        socketio.emit("output_voices", {
-            "items": items,
-            "output_dir": str(output_dir),
-        })
-    except Exception as e:
+        csv_path_raw = (data.get("csv_path") or "").strip()
+        payload = _run_in_native_thread(_collect_preview_items, mo2_path, csv_path_raw)
+        socketio.emit("output_voices", payload)
+    except Exception as exc:
         logger.exception("load_output_voices failed")
-        socketio.emit("error", {"message": str(e), "recoverable": True})
+        socketio.emit("error", {"message": str(exc), "recoverable": True})
 
 
 @socketio.on("regenerate_voice")
 def on_regenerate_voice(data):
-    """Regenerate one voice file with user-edited Chinese text.
-
-    Emits 'regen_started' immediately, then 'regen_complete' or 'regen_failed'
-    when done. Runs in a background thread so the engine load (~30s on first
-    call) doesn't block the SocketIO loop.
-    """
-    from mo2_pipeline import regenerate_single_file
     try:
         mo2_path = Path(data["mo2_path"])
         stem = data["stem"]
         voice_type = data["voice_type"]
         plugin = data["plugin"]
         new_text = (data.get("new_text") or "").strip()
+        raw_style = data.get("style_override", ...)
+        style_arg = (
+            ...
+            if raw_style is Ellipsis
+            else (None if raw_style is None or str(raw_style).strip() == "" else str(raw_style).strip())
+        )
+        key = make_voice_key(plugin, voice_type, stem)
         if not new_text:
-            socketio.emit("regen_failed", {"stem": stem, "message": "Text is empty."})
+            socketio.emit("regen_failed", {"key": key, "stem": stem, "message": "Text is empty."})
             return
-    except KeyError as e:
-        socketio.emit("regen_failed", {"stem": data.get("stem", ""), "message": f"missing field: {e}"})
+    except KeyError as exc:
+        socketio.emit("regen_failed", {"key": "", "stem": data.get("stem", ""), "message": f"missing field: {exc}"})
         return
 
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
-    from mo2_pipeline import load_source_map
     source_map = load_source_map(output_dir)
-    src = source_map.get(stem, "")
+    src = resolve_source_path(source_map, plugin, voice_type, stem)
     if not src or not Path(src).exists():
         socketio.emit("regen_failed", {
+            "key": key,
             "stem": stem,
             "message": "Original source audio is missing — cannot regenerate.",
         })
         return
 
-    socketio.emit("regen_started", {"stem": stem})
-
-    fuz_path = output_dir / "sound" / "voice" / plugin / voice_type / f"{stem}.fuz"
+    socketio.emit("regen_started", {"key": key, "stem": stem})
     engine_name = _resolve_engine()
 
     def worker():
         try:
-            regenerate_single_file(
+            final_fuz = regenerate_single_file(
                 stem=stem,
                 voice_type=voice_type,
                 plugin=plugin,
@@ -671,39 +1212,36 @@ def on_regenerate_voice(data):
                 new_text=new_text,
                 output_mod_dir=output_dir,
                 engine_name=engine_name,
+                style_override=style_arg,
             )
-            # Invalidate the preview cache for the rewritten FUZ so the next
-            # /api/preview decode reflects the new audio.
-            cache_name = f"preview_{abs(hash(str(fuz_path.resolve())))}.wav"
-            cache_file = AUDIO_CACHE_DIR / cache_name
-            if cache_file.exists():
-                try:
-                    cache_file.unlink()
-                except OSError:
-                    pass
+            gen_dur = fast_audio_duration_seconds(final_fuz)
+            orig_dur = fast_audio_duration_seconds(src)
             socketio.emit("regen_complete", {
+                "key": key,
                 "stem": stem,
                 "new_text": new_text,
+                "style_override": None if style_arg is Ellipsis else style_arg,
                 "has_override": True,
+                "gen_duration": gen_dur,
+                "orig_duration": orig_dur,
             })
-        except Exception as e:
+        except Exception as exc:
             logger.exception("regenerate_single_file failed")
-            socketio.emit("regen_failed", {"stem": stem, "message": str(e)})
+            socketio.emit("regen_failed", {"key": key, "stem": stem, "message": str(exc)})
 
     threading.Thread(target=worker, daemon=True).start()
 
 
 @socketio.on("delete_voice")
 def on_delete_voice(data):
-    """Delete a generated voice file and mark its stem as skipped."""
-    from mo2_pipeline import delete_generated_voice
     try:
         mo2_path = Path(data["mo2_path"])
         stem = data["stem"]
         voice_type = data["voice_type"]
         plugin = data["plugin"]
-    except KeyError as e:
-        socketio.emit("delete_failed", {"stem": data.get("stem", ""), "message": f"missing field: {e}"})
+        key = make_voice_key(plugin, voice_type, stem)
+    except KeyError as exc:
+        socketio.emit("delete_failed", {"key": "", "stem": data.get("stem", ""), "message": f"missing field: {exc}"})
         return
 
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
@@ -714,19 +1252,14 @@ def on_delete_voice(data):
             stem=stem, voice_type=voice_type, plugin=plugin,
             output_mod_dir=output_dir, user_selections=user_sel,
         )
-        socketio.emit("delete_complete", {"stem": stem, "deleted": deleted})
-    except Exception as e:
+        socketio.emit("delete_complete", {"key": key, "stem": stem, "deleted": deleted})
+    except Exception as exc:
         logger.exception("delete_generated_voice failed")
-        socketio.emit("delete_failed", {"stem": stem, "message": str(e)})
+        socketio.emit("delete_failed", {"key": key, "stem": stem, "message": str(exc)})
 
 
 @socketio.on("open_filter_csv")
 def on_open_filter_csv(data):
-    """Open Special.csv or Whitelist.csv in the OS default app.
-
-    Restricted to the two known files only — the endpoint cannot be used
-    to open arbitrary paths even though it runs on localhost.
-    """
     kind = (data or {}).get("kind", "")
     if kind == "special":
         path = PROJECT_ROOT / "Output_CN" / "Special.csv"
@@ -743,21 +1276,17 @@ def on_open_filter_csv(data):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            # Create an empty CSV with utf-8-sig BOM (Excel-friendly).
             with path.open("w", encoding="utf-8-sig", newline="") as f:
-                import csv as _csv
                 _csv.DictWriter(f, fieldnames=headers).writeheader()
-        import os as _os
-        _os.startfile(str(path))  # type: ignore[attr-defined]  # Windows-only
+        os.startfile(str(path))  # type: ignore[attr-defined]
         socketio.emit("filter_csv_opened", {"ok": True, "kind": kind, "path": str(path)})
-    except Exception as e:
+    except Exception as exc:
         logger.exception("open_filter_csv failed")
-        socketio.emit("filter_csv_opened", {"ok": False, "kind": kind, "message": str(e)})
+        socketio.emit("filter_csv_opened", {"ok": False, "kind": kind, "message": str(exc)})
 
 
 @socketio.on("check_resume")
 def on_check_resume(data):
-    """On page load: check if an unfinished session exists."""
     mo2_path = Path(data.get("mo2_path", ""))
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
     state_path = output_dir / "_session_state.json"
@@ -772,10 +1301,41 @@ def on_check_resume(data):
         socketio.emit("no_resume", {})
 
 
+def _find_available_port(host: str, preferred_port: int, max_tries: int = 20) -> int:
+    import socket
+
+    for offset in range(max_tries):
+        candidate = preferred_port + offset
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, candidate))
+                return candidate
+            except OSError:
+                continue
+    return preferred_port
+
+
 def main(host: str = "127.0.0.1", port: int = 5000):
+    parser = argparse.ArgumentParser(description="Immersive Chinese Voice Web UI")
+    parser.add_argument("--host", default=host)
+    parser.add_argument("--port", type=int, default=port)
+    parser.add_argument("--auto-port", action="store_true", help="Auto-select next free port if busy")
+    parser.add_argument("--open-browser", action="store_true", help="Open browser once server starts")
+    args, _unknown = parser.parse_known_args()
+
+    actual_port = _find_available_port(args.host, args.port) if args.auto_port else args.port
+    url = f"http://{args.host}:{actual_port}"
+
     logging.basicConfig(level=logging.INFO)
-    logger.info(f"Starting web UI at http://{host}:{port}")
-    socketio.run(app, host=host, port=port)
+    logger.info("Starting Web UI at %s", url)
+    print(f"\n  Immersive Chinese Voice Web UI -> {url}\n", flush=True)
+
+    if args.open_browser:
+        import webbrowser
+
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    socketio.run(app, host=args.host, port=actual_port)
 
 
 if __name__ == "__main__":
