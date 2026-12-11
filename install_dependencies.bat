@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 
 :: --- Pre-flight: Windows build check ---
 set "WIN_BUILD=0"
-for /f "delims=" %%a in ('powershell -NoProfile -Command "[System.Environment]::OSVersion.Version.Build" 2^>nul') do set "WIN_BUILD=%%a"
+for /f "delims=" %%a in ('powershell -NoProfile -NonInteractive -Command "[System.Environment]::OSVersion.Version.Build" ^<nul 2^>nul') do set "WIN_BUILD=%%a"
 if %WIN_BUILD% LSS 17763 goto :win_too_old
 goto :win_ok
 
@@ -21,41 +21,70 @@ exit /b 1
 :win_ok
 chcp 65001 >nul
 cd /d "%~dp0"
+set "ROOT_DIR=%~dp0"
+:: Suppress cross-drive hardlink warnings when uv cache is on C: and project is on D:/E:/F:/G:
+set "UV_LINK_MODE=copy"
 
 echo ======================================================================
 echo            Immersive Chinese Voice 一键环境与引擎安装向导
 echo ======================================================================
 echo.
-echo 请选择您的网络环境 / Please select your network environment:
+echo 请选择您的网络与 Python 引导模式 / Select network ^& Python bootstrap mode:
 echo.
-echo [1] 中国大陆用户 - 清华 PyPI 源 + 魔搭 ModelScope / HF-Mirror 双加速
-echo [2] International Users - Default official PyPI and HuggingFace
+echo [1] 中国大陆用户 - 清华 PyPI 源 + 多源 Python 自动回退 + 魔搭/HF-Mirror (推荐)
+echo [2] International Users - Official PyPI, GitHub ^& HuggingFace
+echo [3] 跳过独立 Python 在线拉取 - 强制仅复用本机/根目录已有 Python (离线包/内网排障)
 echo.
-set /p "choice=请输入数字 [1/2] (默认 1): "
-if "%choice%"=="" set "choice=1"
+if defined ICV_NET_CHOICE (
+    set "choice=!ICV_NET_CHOICE!"
+) else (
+    set /p "choice=请输入数字 [1/2/3] (默认 1): "
+)
+if "!choice!"=="" set "choice=1"
 
 set "TORCH_INDEX=https://download.pytorch.org/whl/cu128"
 set "DL_SOURCE=auto"
-if "%choice%"=="1" (
-    set "UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
-    set "UV_PYTHON_INSTALL_MIRROR=https://mirror.nju.edu.cn/github-release/indygreg/python-build-standalone"
-    set "HF_ENDPOINT=https://hf-mirror.com"
-    set "HF_MIRROR=https://hf-mirror.com"
-    set "DL_SOURCE=auto"
-    echo.
-    echo [已启用] 国内高速加速模式 - 清华源 + ModelScope / HF-Mirror
-) else (
+set "NET_MODE=cn"
+set "SKIP_PYTHON_DL=0"
+if "%ICV_SKIP_PYTHON_DOWNLOAD%"=="1" set "SKIP_PYTHON_DL=1"
+
+if "%choice%"=="2" (
+    set "NET_MODE=intl"
     set "UV_INDEX_URL="
+    set "UV_PYTHON_INSTALL_MIRROR="
     set "HF_ENDPOINT="
     set "HF_MIRROR="
     set "DL_SOURCE=hf"
     echo.
     echo [Enabled] International Mode
+    goto :after_net_choice
+)
+if "%choice%"=="3" (
+    set "NET_MODE=cn"
+    set "SKIP_PYTHON_DL=1"
+    set "UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
+    set "UV_PYTHON_INSTALL_MIRROR="
+    set "HF_ENDPOINT=https://hf-mirror.com"
+    set "HF_MIRROR=https://hf-mirror.com"
+    set "DL_SOURCE=auto"
+    echo.
+    echo [已启用] 本地解释器复用模式 - 跳过独立 cpython 在线下载 + 清华 PyPI 源
+    goto :after_net_choice
 )
 
+set "NET_MODE=cn"
+set "UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
+set "UV_PYTHON_INSTALL_MIRROR=https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone"
+set "HF_ENDPOINT=https://hf-mirror.com"
+set "HF_MIRROR=https://hf-mirror.com"
+set "DL_SOURCE=auto"
+echo.
+echo [已启用] 国内高速加速模式 - 清华源 + 多镜像自动降级回退 + ModelScope / HF-Mirror
+
+:after_net_choice
 echo.
 echo =======================================================
-echo 1. 准备 uv 包管理器 (支持免预装 Python 裸机引导)...
+echo 1. 准备 uv 包管理器与 Python 运行时 (免预装裸机/离线自适应)...
 echo =======================================================
 set "UV_EXE=uv"
 if exist "%~dp0Tools\uv\uv.exe" (
@@ -82,13 +111,27 @@ if exist "%~dp0Tools\uv\uv.exe" (
 )
 "!UV_EXE!" --version
 
+call :resolve_python_runtime
+if not defined TARGET_PYTHON (
+    echo.
+    echo [错误] 未能获取可用的 Python 3.10 / 3.11 运行时！
+    echo [解决方案]
+    echo   1. 请自行从 https://www.python.org/downloads/ 安装 Python 3.11 ^(勾选 Add to PATH^)，
+    echo      随后重新运行本脚本并选择 [3] 跳过独立 Python 在线拉取；
+    echo   2. 或关闭拦截下载的防火墙/杀毒软件后重试。
+    pause
+    exit /b 1
+)
+:: Lock uv from ever attempting unexpected online cpython downloads in later steps
+set "UV_PYTHON_DOWNLOADS=never"
+
 echo.
 echo =======================================================
 echo 2. 同步主程序 Web UI 环境 (Python 3.10 / 3.11)...
 echo =======================================================
 :check_venv_lock
 set "VENV_LOCKED=0"
-for /f "delims=" %%L in ('powershell -NoProfile -Command "$root = (Resolve-Path '.').Path; if (Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) }) { '1' } else { '0' }" 2^>nul') do set "VENV_LOCKED=%%L"
+for /f "delims=" %%L in ('powershell -NoProfile -NonInteractive -Command "$root = (Resolve-Path '.').Path; if (Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) }) { '1' } else { '0' }" ^<nul 2^>nul') do set "VENV_LOCKED=%%L"
 if "!VENV_LOCKED!"=="1" (
     echo.
     echo [提示] 检测到本项目的 Python / Web UI 正在后台运行并占用 .venv 目录！
@@ -98,9 +141,10 @@ if "!VENV_LOCKED!"=="1" (
 )
 
 if exist ".venv\Scripts\python.exe" (
-    "!UV_EXE!" sync
+    "!UV_EXE!" sync --no-python-downloads
 ) else (
-    "!UV_EXE!" sync --python 3.11
+    if exist .venv rmdir /s /q .venv
+    "!UV_EXE!" sync --python "!TARGET_PYTHON!" --no-python-downloads
 )
 if !errorlevel! neq 0 (
     echo.
@@ -122,11 +166,19 @@ echo [3] Fun-CosyVoice3    (轻量极速黑马, ~3.5GB 显存, 抗底噪无译�
 echo [4] Qwen3-TTS         (备选引擎, ~8GB 显存, 2GB 小体积权重)
 echo [5] 黄金双主力组合    (同时安装 VoxCPM2 + IndexTTS2)
 echo.
-set /p "engine_choice=请输入编号, 多个用逗号分隔 (默认 1): "
+if defined ICV_ENGINE_CHOICE (
+    set "engine_choice=!ICV_ENGINE_CHOICE!"
+) else (
+    set /p "engine_choice=请输入编号, 多个用逗号分隔 (默认 1): "
+)
 if "!engine_choice!"=="" set "engine_choice=1"
 
 echo.
-set /p "model_dl=是否立即自动下载对应模型权重? (若已有网盘离线模型包可选 n) [Y/n]: "
+if defined ICV_MODEL_DL (
+    set "model_dl=!ICV_MODEL_DL!"
+) else (
+    set /p "model_dl=是否立即自动下载对应模型权重? (若已有网盘离线模型包可选 n) [Y/n]: "
+)
 if /i "!model_dl!"=="n" (
     set "DOWNLOAD_MODELS=0"
 ) else (
@@ -188,12 +240,12 @@ pushd voxcpm
 call :make_venv
 if "!_step_err!"=="1" goto :engine_env_failed
 if exist requirements.txt (
-    "!UV_EXE!" pip install -r requirements.txt modelscope
+    "!UV_EXE!" pip install --python ".venv\Scripts\python.exe" -r requirements.txt modelscope
 ) else (
-    "!UV_EXE!" pip install voxcpm soundfile modelscope
+    "!UV_EXE!" pip install --python ".venv\Scripts\python.exe" voxcpm soundfile modelscope
 )
 if !errorlevel! neq 0 set "_step_err=1"
-"!UV_EXE!" pip install --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
+"!UV_EXE!" pip install --python ".venv\Scripts\python.exe" --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
 if !errorlevel! neq 0 set "_step_err=1"
 popd
 call :verify_engine voxcpm voxcpm
@@ -213,14 +265,16 @@ if not exist index-tts (
 )
 if not exist index-tts\pyproject.toml (
     echo [警告] index-tts 目录不完整，请确认使用完整发布包或检查网络。
+    set "_session_failed=!_session_failed! indextts2"
     goto :eof
 )
 pushd index-tts
 set "_step_err=0"
 if exist ".venv\Scripts\python.exe" (
-    "!UV_EXE!" sync
+    "!UV_EXE!" sync --no-python-downloads
 ) else (
-    "!UV_EXE!" sync --python 3.11
+    if exist .venv rmdir /s /q .venv
+    "!UV_EXE!" sync --python "!TARGET_PYTHON!" --no-python-downloads
 )
 if !errorlevel! neq 0 set "_step_err=1"
 popd
@@ -239,14 +293,14 @@ if not exist CosyVoice (
 )
 call :make_venv
 if "!_step_err!"=="1" goto :engine_env_failed
-"!UV_EXE!" pip uninstall whisper >nul 2>nul
+"!UV_EXE!" pip uninstall --python ".venv\Scripts\python.exe" whisper >nul 2>nul
 set "_pip_rc=0"
 if exist requirements.txt (
-    "!UV_EXE!" pip install -r requirements.txt
+    "!UV_EXE!" pip install --python ".venv\Scripts\python.exe" -r requirements.txt
     set "_pip_rc=!errorlevel!"
 )
 if !_pip_rc! neq 0 set "_step_err=1"
-"!UV_EXE!" pip install --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
+"!UV_EXE!" pip install --python ".venv\Scripts\python.exe" --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
 if !errorlevel! neq 0 set "_step_err=1"
 popd
 call :verify_engine cosyvoice3 cosyvoice
@@ -261,31 +315,108 @@ pushd qwen-tts
 call :make_venv
 if "!_step_err!"=="1" goto :engine_env_failed
 if exist requirements.txt (
-    "!UV_EXE!" pip install -r requirements.txt
+    "!UV_EXE!" pip install --python ".venv\Scripts\python.exe" -r requirements.txt
 ) else (
-    "!UV_EXE!" pip install qwen-tts soundfile transformers accelerate
+    "!UV_EXE!" pip install --python ".venv\Scripts\python.exe" qwen-tts soundfile transformers accelerate
 )
 if !errorlevel! neq 0 set "_step_err=1"
-"!UV_EXE!" pip install --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
+"!UV_EXE!" pip install --python ".venv\Scripts\python.exe" --reinstall-package torch --reinstall-package torchaudio torch torchaudio --index-url !TORCH_INDEX!
 if !errorlevel! neq 0 set "_step_err=1"
 popd
 call :verify_engine qwen qwen-tts
 if "!DOWNLOAD_MODELS!"=="1" call :run_download qwen
 goto :eof
 
+:: =======================================================================
+:: Python Runtime Discovery & Multi-Mirror Fallback Cascade
+:: =======================================================================
+:resolve_python_runtime
+set "TARGET_PYTHON="
+:: 1. Prefer any already-installed local Python 3.11 (zero network download!)
+call :probe_local_python "3.11"
+if defined TARGET_PYTHON (
+    echo [INFO] 已检测到本机 Python 3.11，直接离线复用 ^(跳过独立 cpython 下载^): !TARGET_PYTHON!
+    goto :eof
+)
+
+:: 2. If user requested skipping online cpython download, jump straight to local 3.10/root fallback
+if "!SKIP_PYTHON_DL!"=="1" goto :fallback_local_310
+
+:: 3. Online cpython 3.11 bootstrap with automatic mirror fallback
+echo [INFO] 本机未检测到现成 Python 3.11，正在准备独立 Python 3.11 运行时...
+if "!NET_MODE!"=="intl" (
+    call :try_install_py311 "GitHub Official Releases" ""
+    if defined TARGET_PYTHON goto :eof
+    call :try_install_py311 "Astral Cloudflare Mirror" "https://python-standalone.org/mirror/astral-sh/python-build-standalone"
+    if defined TARGET_PYTHON goto :eof
+    goto :fallback_local_310
+)
+
+:: Mainland China cascade: NJU (astral-sh) -> Alibaba npmmirror -> Astral Cloudflare -> GitHub Direct (VPN-friendly)
+call :try_install_py311 "南京大学镜像 (astral-sh)" "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone"
+if defined TARGET_PYTHON goto :eof
+call :try_install_py311 "阿里云 npmmirror 镜像" "https://registry.npmmirror.com/-/binary/python-build-standalone"
+if defined TARGET_PYTHON goto :eof
+call :try_install_py311 "Astral 全球 CDN 镜像" "https://python-standalone.org/mirror/astral-sh/python-build-standalone"
+if defined TARGET_PYTHON goto :eof
+call :try_install_py311 "GitHub 官方直连 (兼容代理/梯子)" ""
+if defined TARGET_PYTHON goto :eof
+
+:fallback_local_310
+:: 4. Emergency offline safety net: reuse existing root .venv or any local Python 3.10/3.11
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "TARGET_PYTHON=%~dp0.venv\Scripts\python.exe"
+    echo [INFO] 已自动回退并复用根目录现有解释器 ^(免下载独立 cpython^): !TARGET_PYTHON!
+    goto :eof
+)
+call :probe_local_python ">=3.10,<3.12"
+if defined TARGET_PYTHON (
+    echo [INFO] 已自动回退并复用本机兼容 Python 解释器 ^(免下载独立 cpython^): !TARGET_PYTHON!
+    goto :eof
+)
+goto :eof
+
+:probe_local_python
+set "_py_req=%~1"
+set "_tmp_find=%TEMP%\icv_uv_py_%RANDOM%.txt"
+"!UV_EXE!" python find "!_py_req!" --no-python-downloads > "!_tmp_find!" 2>nul
+if !errorlevel! equ 0 (
+    set "_cand_py="
+    set /p _cand_py=<"!_tmp_find!"
+    if defined _cand_py (
+        if exist "!_cand_py!" set "TARGET_PYTHON=!_cand_py!"
+    )
+)
+if exist "!_tmp_find!" del /q "!_tmp_find!" >nul 2>nul
+goto :eof
+
+:try_install_py311
+set "_m_name=%~1"
+set "_m_url=%~2"
+echo [INFO] 正在尝试通过 [!_m_name!] 获取 Python 3.11...
+set "UV_PYTHON_INSTALL_MIRROR=!_m_url!"
+"!UV_EXE!" python install 3.11
+call :probe_local_python "3.11"
+if defined TARGET_PYTHON (
+    echo [成功] Python 3.11 已就绪: !TARGET_PYTHON!
+    goto :eof
+)
+echo [警告] 源 [!_m_name!] 拉取或解压失败，正在清理缓存并自动切换下一可用源...
+"!UV_EXE!" python uninstall 3.11 >nul 2>nul
+goto :eof
+
 :make_venv
-:: Runs inside the engine folder. A .venv folder without python.exe is a
-:: half-built leftover: rebuild it instead of trusting the folder name.
+:: Runs inside the engine folder. Uses pre-resolved local TARGET_PYTHON offline
+:: so step 3 never triggers broken mirror downloads or half-built .venv folders.
 set "_step_err=0"
 if exist ".venv\Scripts\python.exe" goto :eof
 if exist .venv rmdir /s /q .venv
-"!UV_EXE!" venv --python 3.11
+"!UV_EXE!" venv .venv --python "!TARGET_PYTHON!" --no-python-downloads
 if not exist ".venv\Scripts\python.exe" set "_step_err=1"
 goto :eof
 
 :engine_env_failed
-:: Without its own .venv, "uv pip install" would silently install into the
-:: root .venv instead, so stop this engine here.
+:: Without its own .venv, never allow pip install to run or touch root .venv.
 for %%I in (.) do set "_failed_dir=%%~nxI"
 popd
 echo [错误] !_failed_dir!\.venv 创建失败，已跳过该引擎的依赖安装。
@@ -319,11 +450,11 @@ shift
 set "_dl_extra="
 :_dl_collect
 if "%~1"=="" goto :_dl_call
-set "_dl_extra=!_dl_extra! %~1"
+set "_dl_extra=!_dl_extra! %1"
 shift
 goto :_dl_collect
 :_dl_call
-"!UV_EXE!" run python download_models.py --engine !_dl_engine! --source !DL_SOURCE! --skip-if-present !_dl_extra!
+"!UV_EXE!" run --no-python-downloads python download_models.py --engine !_dl_engine! --source !DL_SOURCE! --skip-if-present !_dl_extra!
 goto :eof
 
 :after_engines
@@ -337,7 +468,7 @@ if defined HF_ENDPOINT (
 if not "!_session_installed!"=="" (
     set "WEB_CFG_NEW=!_session_installed!"
     set "WEB_CFG_FIRST=!_session_first!"
-    "!UV_EXE!" run python -c "import json, os, pathlib; p=pathlib.Path('web_config.json'); cfg=json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}; new=os.environ['WEB_CFG_NEW'].split(';'); first=os.environ['WEB_CFG_FIRST']; installed=sorted(set(cfg.get('installed_engines', [])) | set(e for e in new if e)); cfg['installed_engines']=installed; cfg['tts_engine']=cfg.get('tts_engine') or first; p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')"
+    "!UV_EXE!" run --no-python-downloads python -c "import json, os, pathlib; p=pathlib.Path('web_config.json'); cfg=json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}; new=os.environ['WEB_CFG_NEW'].split(';'); first=os.environ['WEB_CFG_FIRST']; installed=sorted(set(cfg.get('installed_engines', [])) | set(e for e in new if e)); cfg['installed_engines']=installed; cfg['tts_engine']=cfg.get('tts_engine') or first; p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')"
 )
 
 echo.
@@ -353,5 +484,5 @@ if not "!_session_failed!"=="" (
     echo 安装完成！双击 run_web_ui.bat 即可启动中文配音工坊。
     echo =======================================================
 )
+if not "%ICV_NO_PAUSE%"=="1" pause
 endlocal
-pause

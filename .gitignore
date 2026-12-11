@@ -84,9 +84,9 @@ Tools/zSound2wem.cmd
 Tools/
 
 # -------------------- index-tts (Submodule/External Repo) --------------------
-# This is an external git repository - manage separately or as submodule
-index-tts/
-index-tts/converted_wma/
+# Track only our subprocess worker; ignore upstream repo / checkpoints / venv
+index-tts/*
+!index-tts/worker.py
 
 # -------------------- wemap (External Resources) --------------------
 # Third-party mod resources and tools
@@ -125,15 +125,30 @@ uv.lock
 MakeVideo/
 
 # TTS engine environments
-qwen-tts/
+qwen-tts/*
+!qwen-tts/worker.py
+!qwen-tts/requirements.txt
 fish-speech/*
 !fish-speech/worker.py
+voxcpm/*
+!voxcpm/worker.py
+!voxcpm/requirements.txt
+!voxcpm/setup_env.bat
+cosyvoice/*
+!cosyvoice/worker.py
+!cosyvoice/requirements.txt
+
+# Local user voice storage & machine-specific agent rules
+VoicePackStorage/
+.agents/rules/
+.release-notes-*.md
 
 # One-off scripts
 setup_dtdb.bat
 
 # -------------------- Release artifacts --------------------
 Release_Build/
+Release_Netdisk/
 build.log
 
 # Stray temp dirs from generation runs

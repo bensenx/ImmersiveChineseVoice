@@ -1,16 +1,13 @@
 """
-Download TTS engine model weights from HuggingFace.
-
-Invoked by install_dependencies.bat after each engine's venv is created.
-Honors HF_ENDPOINT (e.g. https://hf-mirror.com) automatically — huggingface_hub
-picks it up from the process environment.
+Download TTS engine model weights with dual-source Mainland China acceleration:
+  1. ModelScope (魔搭社区 — full-speed direct download in China, no VPN)
+  2. HuggingFace / HF-Mirror (https://hf-mirror.com)
 
 Usage:
     uv run python download_models.py --engine voxcpm
-    uv run python download_models.py --engine voxcpm --cache-dir voxcpm/hf_cache
+    uv run python download_models.py --engine cosyvoice3 --source auto
     uv run python download_models.py --engine indextts2 --skip-if-present
 """
-
 from __future__ import annotations
 
 import argparse
@@ -19,8 +16,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-# huggingface_hub is a transitive dep of every TTS engine venv we ship; if the
-# caller invoked this from a stripped venv we install it on demand.
 try:
     from huggingface_hub import snapshot_download, hf_hub_download
 except ImportError:
@@ -30,7 +25,6 @@ except ImportError:
     )
     from huggingface_hub import snapshot_download, hf_hub_download  # noqa: E402
 
-
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
@@ -38,73 +32,138 @@ def _default_cache(engine: str) -> Path:
     return {
         "voxcpm": PROJECT_ROOT / "voxcpm" / "hf_cache",
         "qwen": PROJECT_ROOT / "qwen-tts" / "hf_cache",
+        "qwen_design": PROJECT_ROOT / "qwen-tts" / "hf_cache",
+        "cosyvoice3": PROJECT_ROOT / "cosyvoice" / "checkpoints" / "Fun-CosyVoice3-0.5B",
         "fish": PROJECT_ROOT / "fish-speech" / "checkpoints" / "s2-pro",
-        "indextts2": PROJECT_ROOT / "index-tts" / "checkpoints" / "hf_cache",
+        "indextts2": PROJECT_ROOT / "index-tts" / "checkpoints",
     }[engine]
 
 
 def _hub_cache_ready(cache_dir: Path, org: str, name: str) -> bool:
-    return (cache_dir / "hub" / f"models--{org}--{name}" / "refs" / "main").exists()
+    snapshots = cache_dir / "hub" / f"models--{org}--{name}" / "snapshots"
+    if not snapshots.is_dir():
+        return False
+    for rev in snapshots.iterdir():
+        if rev.is_dir() and any(
+            f.is_file() and f.suffix.lower() in (".safetensors", ".bin")
+            for f in rev.iterdir()
+        ):
+            return True
+    return False
 
 
 def _is_present(engine: str, cache_dir: Path) -> bool:
     if engine == "voxcpm":
-        return _hub_cache_ready(cache_dir, "openbmb", "VoxCPM2")
+        return (
+            _hub_cache_ready(cache_dir, "openbmb", "VoxCPM2")
+            or (cache_dir / "config.json").exists()
+        )
     if engine == "qwen":
         return _hub_cache_ready(cache_dir, "Qwen", "Qwen3-TTS-12Hz-1.7B-Base")
+    if engine == "qwen_design":
+        return _hub_cache_ready(cache_dir, "Qwen", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+    if engine == "cosyvoice3":
+        return (cache_dir / "cosyvoice3.yaml").exists() or (cache_dir / "llm.pt").exists()
     if engine == "fish":
-        # fish uses local_dir layout, not hub-cache
         return (cache_dir / "codec.pth").exists()
     if engine == "indextts2":
-        # Treat the w2v-bert prerequisite as the sentinel
-        return _hub_cache_ready(cache_dir, "facebook", "w2v-bert-2.0")
+        hf_sub = cache_dir / "hf_cache" if cache_dir.name != "hf_cache" else cache_dir
+        ckpt_root = cache_dir if cache_dir.name != "hf_cache" else cache_dir.parent
+        return (ckpt_root / "gpt.pth").exists() and _hub_cache_ready(hf_sub, "facebook", "w2v-bert-2.0")
     return False
 
 
-def _download_voxcpm(cache_dir: Path) -> None:
+def _try_modelscope_download(model_id: str, local_dir: Path) -> bool:
+    """Attempt fast domestic download via ModelScope if available or installable."""
+    try:
+        from modelscope.hub.snapshot_download import snapshot_download as ms_download  # type: ignore
+    except ImportError:
+        return False
+    try:
+        print(f"[ModelScope] Downloading {model_id} -> {local_dir} ...")
+        local_dir.mkdir(parents=True, exist_ok=True)
+        ms_download(model_id=model_id, local_dir=str(local_dir))
+        return True
+    except Exception as exc:
+        print(f"[ModelScope] Fallback to HuggingFace/Mirror ({exc})")
+        return False
+
+
+def _prefer_modelscope(source: str) -> bool:
+    if source == "modelscope":
+        return True
+    if source == "hf":
+        return False
+    # auto: prefer ModelScope when user opted into China mirror
+    ep = os.environ.get("HF_ENDPOINT", "")
+    return "hf-mirror" in ep.lower()
+
+
+def _download_voxcpm(cache_dir: Path, source: str = "auto") -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     snapshot_download(repo_id="openbmb/VoxCPM2", cache_dir=str(cache_dir))
 
 
-def _download_qwen(cache_dir: Path) -> None:
+def _download_qwen(cache_dir: Path, source: str = "auto") -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     snapshot_download(repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base", cache_dir=str(cache_dir))
 
 
-def _download_fish(local_dir: Path) -> None:
+def _download_qwen_design(cache_dir: Path, source: str = "auto") -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_download(repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", cache_dir=str(cache_dir))
+
+
+def _download_cosyvoice3(local_dir: Path, source: str = "auto") -> None:
+    local_dir.mkdir(parents=True, exist_ok=True)
+    if _prefer_modelscope(source) and _try_modelscope_download(
+        "FunAudioLLM/Fun-CosyVoice3-0.5B-2512", local_dir
+    ):
+        return
+    snapshot_download(repo_id="FunAudioLLM/Fun-CosyVoice3-0.5B-2512", local_dir=str(local_dir))
+
+
+def _download_fish(local_dir: Path, source: str = "auto") -> None:
     local_dir.mkdir(parents=True, exist_ok=True)
     snapshot_download(repo_id="fishaudio/s2-pro", local_dir=str(local_dir))
 
 
-def _download_indextts2(cache_dir: Path) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    # 1) w2v-bert-2.0 (full snapshot — needed for semantic features)
-    snapshot_download(repo_id="facebook/w2v-bert-2.0", cache_dir=str(cache_dir))
-    # 2) MaskGCT semantic codec (single file)
+def _download_indextts2(cache_dir: Path, source: str = "auto") -> None:
+    ckpt_dir = cache_dir if cache_dir.name != "hf_cache" else cache_dir.parent
+    hf_cache = ckpt_dir / "hf_cache"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    hf_cache.mkdir(parents=True, exist_ok=True)
+
+    # 1) Main IndexTTS-2 checkpoints (config.yaml, gpt.pth, s2mel.pth, bpe.model, etc.)
+    if not (ckpt_dir / "gpt.pth").exists():
+        if not (_prefer_modelscope(source) and _try_modelscope_download("IndexTeam/IndexTTS-2", ckpt_dir)):
+            snapshot_download(repo_id="IndexTeam/IndexTTS-2", local_dir=str(ckpt_dir))
+
+    # 2) Auxiliary semantic/speaker encoders cached under checkpoints/hf_cache
+    snapshot_download(repo_id="facebook/w2v-bert-2.0", cache_dir=str(hf_cache))
     hf_hub_download(
         repo_id="amphion/MaskGCT",
         filename="semantic_codec/model.safetensors",
-        cache_dir=str(cache_dir),
+        cache_dir=str(hf_cache),
     )
-    # 3) campplus speaker encoder (single file)
     hf_hub_download(
         repo_id="funasr/campplus",
         filename="campplus_cn_common.bin",
-        cache_dir=str(cache_dir),
+        cache_dir=str(hf_cache),
     )
-    print(
-        "[NOTE] IndexTTS2 also requires its own main checkpoint files "
-        "(config.yaml, gpt, s2mel) from the index-tts repo. Clone "
-        "https://github.com/index-tts/index-tts into ./index-tts/ and place "
-        "the checkpoints under index-tts/checkpoints/ per that repo's README."
+    snapshot_download(
+        repo_id="nvidia/bigvgan_v2_22khz_80band_256x",
+        cache_dir=str(hf_cache),
     )
 
 
 _DISPATCH = {
     "voxcpm": _download_voxcpm,
-    "qwen": _download_qwen,
-    "fish": _download_fish,
     "indextts2": _download_indextts2,
+    "cosyvoice3": _download_cosyvoice3,
+    "qwen": _download_qwen,
+    "qwen_design": _download_qwen_design,
+    "fish": _download_fish,
 }
 
 
@@ -112,6 +171,12 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Download TTS engine model weights.")
     p.add_argument("--engine", required=True, choices=list(_DISPATCH.keys()))
     p.add_argument("--cache-dir", default=None, help="Override default cache path.")
+    p.add_argument(
+        "--source",
+        default="auto",
+        choices=["auto", "hf", "modelscope"],
+        help="Preferred weight hub (auto uses ModelScope/HF-Mirror when in China mode).",
+    )
     p.add_argument(
         "--skip-if-present",
         action="store_true",
@@ -126,18 +191,16 @@ def main() -> int:
         return 0
 
     endpoint = os.environ.get("HF_ENDPOINT") or "https://huggingface.co"
-    print(f"Downloading {args.engine} models from {endpoint} ...")
-    print(f"  cache: {cache_dir}")
+    print(f"Downloading {args.engine} models (source={args.source}, hf={endpoint}) ...")
+    print(f"  target: {cache_dir}")
 
     try:
-        _DISPATCH[args.engine](cache_dir)
+        _DISPATCH[args.engine](cache_dir, source=args.source)
     except Exception as exc:
         print(f"[ERROR] Failed to download {args.engine} models: {exc}")
         print(
-            "        If you are in mainland China, set "
-            "HF_ENDPOINT=https://hf-mirror.com and retry. "
-            "Otherwise check your network/proxy. Models will also be "
-            "downloaded automatically on first generation."
+            "        If you are in mainland China, set HF_ENDPOINT=https://hf-mirror.com "
+            "or place offline ModelPack weights into the engine directory."
         )
         return 1
 
