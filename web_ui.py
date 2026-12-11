@@ -20,7 +20,8 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from flask_socketio import SocketIO
 
-from filter_logic import BLOCKED_TEXTS, load_blocklist, should_skip_voice
+from audio_fx import detect_leading_burst_split
+from filter_logic import BLOCKED_TEXTS, diagnose_tts_script_line, load_blocklist, should_skip_voice
 from mo2_integration.csv_sync import sync_selections_to_csv
 from mo2_integration.mo2_config import MO2Config, MO2ConfigError
 from mo2_integration.progress_tracker import ProgressTracker
@@ -38,6 +39,7 @@ from mo2_pipeline import (
     inspect_output_qa,
     load_audition_history,
     load_source_map,
+    load_splice_overrides,
     load_style_overrides,
     load_text_overrides,
     pack_output_archive,
@@ -46,6 +48,7 @@ from mo2_pipeline import (
     resolve_output_voices_coverage,
     resolve_source_path,
     run_generation,
+    save_splice_override,
     save_text_override,
     _lookup_3tuple_or_stem,
 )
@@ -58,6 +61,16 @@ from utils import (
     fast_audio_duration_seconds,
     make_voice_key,
     split_voice_key,
+)
+from voice_design import (
+    DEFAULT_ANCHOR_TEXT_ZH,
+    DEFAULT_DESIGN_LIBRARY_DIR,
+    DEFAULT_DESIGN_TAKES_DIR,
+    DesignedVoiceStore,
+    cast_voice_candidates,
+    get_voice_archetype,
+    list_voice_archetypes,
+    resolve_preferred_designer_engine,
 )
 from voice_profiles import VoiceProfile, VoiceProfileStore
 from voice_studio import (
@@ -165,6 +178,9 @@ def _engine_status() -> dict:
         "qwen": status("qwen-tts", _hf_model_present(
             base / "qwen-tts" / "hf_cache", "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base"
         )),
+        "qwen_design": status("qwen-tts", _hf_model_present(
+            base / "qwen-tts" / "hf_cache", "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+        )),
         "fish": status("fish-speech", (base / "fish-speech" / "checkpoints" / "s2-pro").exists()),
     }
 
@@ -244,6 +260,10 @@ def register_preview_root(path: Path) -> None:
 
 
 register_preview_root(AUDITION_DIR)
+DEFAULT_DESIGN_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+DEFAULT_DESIGN_TAKES_DIR.mkdir(parents=True, exist_ok=True)
+register_preview_root(DEFAULT_DESIGN_LIBRARY_DIR)
+register_preview_root(DEFAULT_DESIGN_TAKES_DIR)
 
 
 def _is_allowed_preview_path(target: Path) -> bool:
@@ -597,12 +617,15 @@ def api_studio_synthesize():
     plugin = (body.get("plugin") or "").strip()
     voice_type = (body.get("voice_type") or "").strip()
     ref_path_raw = (body.get("reference_path") or "").strip()
+    designed_voice_id = (body.get("designed_voice_id") or "").strip()
+    control = (body.get("control") or "").strip()
+    fx_preset = (body.get("fx_preset") or "none").strip()
     output_dir_raw = (body.get("output_dir") or "").strip()
     engine_name = (body.get("engine") or "").strip() or _resolve_engine()
     speed = float(body.get("speed") or 1.0)
 
-    if not plugin or not voice_type or not ref_path_raw or not output_dir_raw:
-        return jsonify({"ok": False, "message": "请填写完整的插件名、语音类型、参考音频路径和输出目录"}), 400
+    if not plugin or not voice_type or (not ref_path_raw and not designed_voice_id) or not output_dir_raw:
+        return jsonify({"ok": False, "message": "请填写完整的插件名、语音类型、参考声线（本地音频或专属声线库）和输出目录"}), 400
 
     lines, parse_errors = parse_line_table(lines_raw)
     if parse_errors:
@@ -610,15 +633,19 @@ def api_studio_synthesize():
     if not lines:
         return jsonify({"ok": False, "message": "未解析到有效台词行"}), 400
 
-    ref_p = Path(ref_path_raw)
-    if ref_p.is_dir():
-        pooled = AUDITION_DIR / f"studio_bank_{voice_type}.wav"
-        built_ref = reference_from_recordings([ref_p], pooled)
-        if not built_ref:
-            return jsonify({"ok": False, "message": f"目录中未找到可用参考音频: {ref_p}"}), 400
-        ref_p = built_ref
-    elif not ref_p.is_file():
-        return jsonify({"ok": False, "message": f"参考音频文件不存在: {ref_p}"}), 400
+    ref_p: Path | None = None
+    if not designed_voice_id:
+        cand_p = Path(ref_path_raw)
+        if cand_p.is_dir():
+            pooled = AUDITION_DIR / f"studio_bank_{voice_type}.wav"
+            built_ref = reference_from_recordings([cand_p], pooled)
+            if not built_ref:
+                return jsonify({"ok": False, "message": f"目录中未找到可用参考音频: {cand_p}"}), 400
+            ref_p = built_ref
+        elif not cand_p.is_file():
+            return jsonify({"ok": False, "message": f"参考音频文件不存在: {cand_p}"}), 400
+        else:
+            ref_p = cand_p
 
     out_dir = Path(output_dir_raw)
     try:
@@ -630,6 +657,9 @@ def api_studio_synthesize():
             output_dir=out_dir,
             engine_name=engine_name,
             speed=speed,
+            designed_voice_id=designed_voice_id,
+            control=control,
+            fx_preset=fx_preset,
         )
         results = _run_in_native_thread(studio_synthesize, job)
         register_preview_root(out_dir)
@@ -645,6 +675,162 @@ def api_studio_synthesize():
         })
     except Exception as exc:
         logger.exception("Voice Studio synthesis failed")
+        return jsonify({"ok": False, "message": str(exc)}), 500
+
+
+@app.route("/api/voice_design/presets", methods=["GET"])
+def api_voice_design_presets():
+    avail = _engine_availability()
+    return jsonify({
+        "ok": True,
+        "archetypes": list_voice_archetypes(),
+        "default_anchor_text": DEFAULT_ANCHOR_TEXT_ZH,
+        "preferred_designer": resolve_preferred_designer_engine(),
+        "designers": {
+            "qwen_design": bool(avail.get("qwen_design")),
+            "voxcpm": bool(avail.get("voxcpm")),
+        },
+    })
+
+
+@app.route("/api/voice_design/library", methods=["GET"])
+def api_voice_design_library_list():
+    store = DesignedVoiceStore.load()
+    register_preview_root(store.library_dir)
+    return jsonify({
+        "ok": True,
+        "voices": [v.to_dict() for v in store.list_voices()],
+    })
+
+
+@app.route("/api/voice_design/library", methods=["POST"])
+def api_voice_design_library_save():
+    body = request.get_json(silent=True) or {}
+    src_wav = (body.get("wav_path") or "").strip()
+    name = (body.get("name") or "").strip()
+    if not src_wav or not Path(src_wav).is_file():
+        return jsonify({"ok": False, "message": "未找到候选试听音频文件"}), 400
+    if not name:
+        return jsonify({"ok": False, "message": "请为该角色声线填写一个名称"}), 400
+
+    archetype_id = (body.get("archetype_id") or "").strip()
+    arch = get_voice_archetype(archetype_id) if archetype_id else None
+    store = DesignedVoiceStore.load()
+    dv = store.register_from_wav(
+        src_wav=Path(src_wav),
+        name=name,
+        designer_engine=(body.get("designer_engine") or "qwen_design").strip(),
+        design_prompt=(body.get("design_prompt") or (arch.design_prompt if arch else "")).strip(),
+        anchor_text=(body.get("anchor_text") or (arch.anchor_text if arch else "")).strip(),
+        archetype_id=archetype_id,
+        recommended_control=(body.get("recommended_control") or (arch.recommended_control if arch else "")).strip(),
+        recommended_fx=(body.get("recommended_fx") or (arch.recommended_fx if arch else "none")).strip(),
+        seed=int(body.get("seed") or 42),
+    )
+    register_preview_root(store.library_dir)
+    return jsonify({"ok": True, "voice": dv.to_dict()})
+
+
+@app.route("/api/voice_design/library", methods=["DELETE"])
+def api_voice_design_library_delete():
+    body = request.get_json(silent=True) or {}
+    vid = (body.get("voice_id") or "").strip()
+    store = DesignedVoiceStore.load()
+    removed = store.delete(vid)
+    return jsonify({"ok": removed, "voice_id": vid}), (200 if removed else 404)
+
+
+@app.route("/api/voice_design/cast", methods=["POST"])
+def api_voice_design_cast():
+    body = request.get_json(silent=True) or {}
+    prompt = (body.get("design_prompt") or "").strip()
+    anchor_text = (body.get("anchor_text") or "").strip()
+    archetype_id = (body.get("archetype_id") or "").strip()
+    designer = (body.get("designer_engine") or "").strip() or None
+    takes = int(body.get("num_takes") or 3)
+    seed = int(body.get("base_seed") or 42)
+
+    try:
+        res = _run_in_native_thread(
+            cast_voice_candidates,
+            design_prompt=prompt,
+            anchor_text=anchor_text,
+            designer_engine=designer,
+            num_takes=takes,
+            base_seed=seed,
+            archetype_id=archetype_id,
+            takes_dir=DEFAULT_DESIGN_TAKES_DIR,
+        )
+        register_preview_root(DEFAULT_DESIGN_TAKES_DIR)
+        return jsonify(res)
+    except Exception as exc:
+        logger.exception("Voice design casting failed")
+        return jsonify({"ok": False, "message": str(exc)}), 500
+
+
+@app.route("/api/detect_splice", methods=["POST"])
+def api_detect_splice():
+    """Detect the leading laugh/sigh/breath valley split point in an original voice clip."""
+    body = request.get_json(silent=True) or {}
+    src = (body.get("source_path") or "").strip()
+    if not src or not Path(src).is_file():
+        return jsonify({"ok": False, "message": "未找到原始语音文件"}), 404
+    src_path = Path(src)
+    cache_wav = AUDIO_CACHE_DIR / f"splice_{abs(hash(str(src_path.resolve())))}.wav"
+    if not cache_wav.is_file():
+        if not convert_audio_to_wav(src_path, cache_wav, temp_dir=AUDIO_CACHE_DIR):
+            return jsonify({"ok": False, "message": "原声解码失败"}), 500
+    split_sec = detect_leading_burst_split(cache_wav)
+    return jsonify({"ok": True, "suggested_splice_sec": split_sec})
+
+
+@app.route("/api/export_showcase", methods=["POST"])
+def api_export_showcase():
+    """Export an interactive HTML bilingual & A/B comparison page bundle."""
+    from comparison_page import export_comparison_html
+
+    body = request.get_json(silent=True) or {}
+    mo2_path = (body.get("mo2_path") or "").strip()
+    if not mo2_path:
+        return jsonify({"ok": False, "message": "Missing mo2_path"}), 400
+    plugins = body.get("plugins") or None
+    title = (body.get("title") or "").strip()
+    out_dir_raw = (body.get("output_dir") or "").strip()
+    try:
+        res = _run_in_native_thread(
+            export_comparison_html,
+            mo2_path=Path(mo2_path),
+            output_dir=Path(out_dir_raw) if out_dir_raw else None,
+            plugins=plugins,
+            title=title,
+        )
+        return jsonify(res)
+    except Exception as exc:
+        logger.exception("Showcase export failed")
+        return jsonify({"ok": False, "message": str(exc)}), 500
+
+
+@app.route("/api/qa/repair_lips", methods=["POST"])
+def api_qa_repair_lips():
+    """Losslessly inject missing FaceFX `.lip` mouth sync into existing `.fuz` files."""
+    from mo2_pipeline import repair_missing_fuz_lips
+
+    body = request.get_json(silent=True) or {}
+    mo2_path = (body.get("mo2_path") or "").strip()
+    if not mo2_path:
+        return jsonify({"ok": False, "message": "Missing mo2_path"}), 400
+    csv_raw = (body.get("csv_path") or "").strip() or None
+    out_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
+    try:
+        res = _run_in_native_thread(
+            repair_missing_fuz_lips,
+            out_dir,
+            mo2_path=Path(mo2_path),
+            csv_path=csv_raw,
+        )
+        return jsonify(res)
+    except Exception as exc:
+        logger.exception("repair_missing_fuz_lips failed")
         return jsonify({"ok": False, "message": str(exc)}), 500
 
 
@@ -857,6 +1043,7 @@ def on_build_voice_list(data):
                 "raw_chinese_text": w.raw_chinese_text,
                 "english_text": w.english_text,
                 "stage_notes": w.stage_notes,
+                "script_pitfalls": diagnose_tts_script_line(w.raw_chinese_text or "", w.chinese_text or "", w.stem),
                 "source_path": str(w.source_path),
                 "source_mod": w.source_mod,
                 "skipped": is_skipped,
@@ -1059,6 +1246,7 @@ def _collect_preview_items(mo2_path: Path, csv_path_raw: str) -> dict:
     source_map = load_source_map(output_dir)
     text_overrides = load_text_overrides(output_dir)
     style_overrides = load_style_overrides(output_dir)
+    splice_overrides = load_splice_overrides(output_dir)
     manifest = GenerationManifest(manifest_path=output_dir / "generation_manifest.json")
 
     for src in source_map.values():
@@ -1136,8 +1324,9 @@ def _collect_preview_items(mo2_path: Path, csv_path_raw: str) -> dict:
             "original_path": orig_path,
             "gen_duration": gen_dur,
             "orig_duration": orig_dur,
-            "has_override": override_val is not None or key in style_overrides,
+            "has_override": override_val is not None or key in style_overrides or key in splice_overrides,
             "style_override": style_overrides.get(key),
+            "splice_prefix_sec": splice_overrides.get(key, 0.0),
             "suspicion_score": round(suspicion, 1),
             "qa_flags": qa_flags,
         })
@@ -1180,6 +1369,8 @@ def on_regenerate_voice(data):
             if raw_style is Ellipsis
             else (None if raw_style is None or str(raw_style).strip() == "" else str(raw_style).strip())
         )
+        raw_splice = data.get("splice_prefix_sec")
+        splice_arg = float(raw_splice) if (raw_splice is not None and str(raw_splice).strip() != "") else None
         key = make_voice_key(plugin, voice_type, stem)
         if not new_text:
             socketio.emit("regen_failed", {"key": key, "stem": stem, "message": "Text is empty."})
@@ -1212,6 +1403,7 @@ def on_regenerate_voice(data):
                 new_text=new_text,
                 output_mod_dir=output_dir,
                 engine_name=engine_name,
+                splice_prefix_sec=splice_arg,
                 style_override=style_arg,
             )
             gen_dur = fast_audio_duration_seconds(final_fuz)
@@ -1221,6 +1413,7 @@ def on_regenerate_voice(data):
                 "stem": stem,
                 "new_text": new_text,
                 "style_override": None if style_arg is Ellipsis else style_arg,
+                "splice_prefix_sec": splice_arg,
                 "has_override": True,
                 "gen_duration": gen_dur,
                 "orig_duration": orig_dur,

@@ -1,216 +1,1072 @@
 <!doctype html>
-<html lang="zh">
+<html lang="zh" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <title data-i18n="app.title">中文语音生成器 — MO2</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-i18n="app.title">Mandarin Born — 上古卷轴 5 中文语音工坊</title>
   <link rel="stylesheet" href="/style.css">
-  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"
-          integrity="sha384-2huaZvOR9iDzHqslqwpR87isEmrfxqyWOF7hr7BY6KG0+hVKLoEXMPUJw3ynWuhO"
-          crossorigin="anonymous"></script>
+  <script src="/vendor/socket.io.min.js"></script>
 </head>
 <body>
-  <div class="lang-toggle" id="lang-toggle">
-    <button data-lang="zh" class="active" data-i18n="lang.zh">中文</button>
-    <button data-lang="en" data-i18n="lang.en">EN</button>
+  <div class="app-shell">
+    <!-- ==================== SCULPTED LEFT NAVIGATION RAIL ==================== -->
+    <aside class="sidebar" aria-label="Primary Workspace">
+      <div class="sidebar-top">
+        <!-- Distinctive Brand Emblem -->
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 17v-2M10 21V11M16 26V6M22 21V11M27 17v-2"/>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <h1 data-i18n="app.header">Mandarin Born</h1>
+            <p class="brand-sub" data-i18n="app.subtitle">天际中文语音工坊</p>
+          </div>
+        </div>
+
+        <!-- PRIMARY SECTION: Core Mod Dubbing Workflow -->
+        <div class="nav-section">
+          <div class="nav-section-label" data-i18n="nav.section_primary">核心配音流程</div>
+          <nav class="workspace-nav">
+            <button type="button" id="nav-wizard" class="nav-tab nav-tab-primary active">
+              <span class="nav-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                </svg>
+              </span>
+              <span data-i18n="nav.wizard">配音向导</span>
+            </button>
+
+            <!-- Nested Vertical Wizard Stepper (keeps main canvas clean!) -->
+            <div id="wizard-stepper-wrap" class="stepper-bar">
+              <div class="stepper-inner">
+                <nav id="stepper" aria-label="Wizard Progress"></nav>
+              </div>
+            </div>
+
+            <button type="button" id="btn-preview-output" class="nav-tab">
+              <span class="nav-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 18v-6a9 9 0 0 1 18 0v6"/>
+                  <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/>
+                </svg>
+              </span>
+              <span data-i18n="nav.preview">预览与质检</span>
+            </button>
+          </nav>
+        </div>
+
+        <!-- SECONDARY SECTION: Creation & Tuning Tools -->
+        <div class="nav-section">
+          <div class="nav-section-label" data-i18n="nav.section_tools">进阶工坊</div>
+          <nav class="workspace-nav">
+            <button type="button" id="nav-designer" class="nav-tab nav-tab-secondary">
+              <span class="nav-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/>
+                  <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                </svg>
+              </span>
+              <span data-i18n="nav.designer">声线设计台</span>
+            </button>
+
+            <button type="button" id="nav-studio" class="nav-tab nav-tab-secondary">
+              <span class="nav-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  <line x1="12" y1="19" x2="12" y2="22"/>
+                </svg>
+              </span>
+              <span data-i18n="nav.studio">新台词工坊</span>
+            </button>
+
+            <button type="button" id="btn-rail-global-profile" class="nav-tab nav-tab-secondary">
+              <span class="nav-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+                  <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+                  <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+                  <line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>
+                </svg>
+              </span>
+              <span data-i18n="nav.global_profile">全局克隆参数</span>
+            </button>
+          </nav>
+        </div>
+      </div>
+
+      <!-- TERTIARY UTILITY DOCK: System Health Pill + Theme & Language -->
+      <div class="sidebar-footer">
+        <button type="button" id="nav-doctor" class="health-capsule" data-i18n-attr="title:nav.doctor">
+          <span id="rail-doctor-dot" class="status-dot"></span>
+          <span class="health-capsule-copy">
+            <strong data-i18n="nav.doctor">环境体检</strong>
+            <small id="rail-doctor-label" data-i18n="nav.health_checking">检测本机硬件中…</small>
+          </span>
+          <svg class="health-refresh-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+          </svg>
+        </button>
+
+        <div class="topbar-controls">
+          <button type="button" id="theme-toggle" class="icon-btn" data-i18n-attr="title:theme.toggle_title" aria-label="Toggle theme">
+            <span id="theme-icon">☾</span>
+          </button>
+          <div class="lang-toggle" id="lang-toggle" role="group" aria-label="Language">
+            <button type="button" data-lang="zh" class="active" data-i18n="lang.zh">中文</button>
+            <button type="button" data-lang="en" data-i18n="lang.en">EN</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="workspace-stage">
+      <main class="main-container">
+      <!-- ==================== STEP 1: CONFIGURATION ==================== -->
+      <section id="step-config" class="step active">
+        <!-- Quick Onboarding Strip -->
+        <div class="onboarding-wrap" id="onboarding-wrap">
+          <div class="onboarding-head">
+            <div class="onboarding-title">
+              <span class="badge-dot"></span>
+              <span data-i18n="guide.banner_title">三步快速上手指南</span>
+            </div>
+            <button type="button" id="btn-toggle-guide" class="btn-ghost btn-sm" data-i18n="guide.toggle_hide">收起引导</button>
+          </div>
+          <div id="onboarding-cards" class="onboarding-grid">
+            <div class="onboarding-card">
+              <div class="onboarding-num">01</div>
+              <div>
+                <h4 data-i18n="guide.card1.title">1. 填入 MO2 根目录</h4>
+                <p data-i18n="guide.card1.desc">自动识别当前启用的模组顺序；留空 CSV 即可直接从已汉化的 ESP / STRINGS 提取中英文台词。</p>
+              </div>
+            </div>
+            <div class="onboarding-card">
+              <div class="onboarding-num">02</div>
+              <div>
+                <h4 data-i18n="guide.card2.title">2. 勾选模组与试听调音</h4>
+                <p data-i18n="guide.card2.desc">自动剔除战吼与括号动作词；支持为重要 NPC 开启「黄金音色池」并实时与英文原声 A/B 对比。</p>
+              </div>
+            </div>
+            <div class="onboarding-card">
+              <div class="onboarding-num">03</div>
+              <div>
+                <h4 data-i18n="guide.card3.title">3. 批量生成与断点续传</h4>
+                <p data-i18n="guide.card3.desc">自动合成中文语音、Runalip 口型并封包至 ChineseVoicePack_Auto，随时暂停也不会丢失进度。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- System Doctor Diagnostic Strip -->
+        <div id="doctor-banner" class="doctor-strip hidden" role="status"></div>
+
+        <!-- Main Step 1 Card -->
+        <div class="surface-card">
+          <div class="section-header">
+            <div>
+              <h2 data-i18n="step1.title">基础路径与语音克隆引擎</h2>
+              <p class="section-sub" data-i18n="step1.subtitle">配置 Mod Organizer 2 实例路径，并选择适合你显卡显存的本地语音克隆模型。</p>
+            </div>
+            <button type="button" id="btn-global-profile" class="btn-secondary">
+              <span>🎛️</span>
+              <span data-i18n="step1.btn_global_profile">全局默认克隆参数</span>
+            </button>
+          </div>
+
+          <div class="config-form-stack">
+            <div class="field-group">
+              <div class="field-label-row">
+                <label for="mo2-path" class="field-label" data-i18n="step1.mo2_label">MO2 实例根目录</label>
+                <span class="pill pill-primary" data-i18n="step1.mo2_badge">必填</span>
+              </div>
+              <div class="input-with-action">
+                <input id="mo2-path" class="text-input" type="text" placeholder="例如：G:\SkyrimSE_MO2" data-i18n-attr="placeholder:step1.mo2_ph">
+                <button type="button" id="btn-detect-mo2" class="btn-secondary btn-sm" data-i18n="step1.btn_detect_mo2">🔍 自动检测 MO2</button>
+              </div>
+              <div id="mo2-detected-list" class="mo2-detect-chips hidden"></div>
+              <span class="field-hint" data-i18n="step1.mo2_hint">请填写 MO2 根目录，而非里面的 mods 或 overwrite 子目录。</span>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <label for="csv-path" class="field-label" data-i18n="step1.csv_label">LazyVoiceFinder 对照表 CSV</label>
+                <span class="pill pill-emerald" data-i18n="step1.csv_badge">可选 · 留空自动直读汉化 ESP</span>
+              </div>
+              <input id="csv-path" class="text-input" type="text" placeholder="留空即自动解析已汉化 ESP/STRINGS" data-i18n-attr="placeholder:step1.csv_ph">
+              <span class="field-hint" data-i18n="step1.csv_hint">若模组已在 MO2 内安装汉化补丁，直接留空即可；提供双语 CSV 可额外补充英文参考文本。</span>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <label for="tts-engine" class="field-label" data-i18n="step1.engine_label">选择本地语音克隆引擎</label>
+              </div>
+
+              <!-- Visual Interactive Engine Cards -->
+              <div id="engine-cards" class="engine-grid" role="radiogroup" aria-label="TTS Engine">
+                <div class="engine-card selected" data-engine="voxcpm" tabindex="0" role="radio" aria-checked="true">
+                  <div class="engine-card-top">
+                    <span class="engine-title">VoxCPM2</span>
+                    <span class="pill pill-indigo" data-i18n="engine.badge.recommended">主力推荐</span>
+                  </div>
+                  <p class="engine-desc" data-i18n="engine.voxcpm.desc">48kHz 原生超清采样，跨语种音色还原极稳，支持自然语言风格指令与普通话锚点。</p>
+                  <div class="engine-meta">
+                    <span class="meta-chip">~8 GB VRAM</span>
+                    <span class="meta-chip">48 kHz</span>
+                    <span class="engine-status" data-engine-status="voxcpm"></span>
+                  </div>
+                </div>
+
+                <div class="engine-card" data-engine="indextts2" tabindex="0" role="radio" aria-checked="false">
+                  <div class="engine-card-top">
+                    <span class="engine-title">IndexTTS2</span>
+                    <span class="pill pill-slate" data-i18n="engine.badge.sweetspot">6G 甜点首选</span>
+                  </div>
+                  <p class="engine-desc" data-i18n="engine.indextts2.desc">音色与情绪独立解耦，支持原声情绪权重调节，中文咬字自然，中低显存友好。</p>
+                  <div class="engine-meta">
+                    <span class="meta-chip">~6 GB VRAM</span>
+                    <span class="meta-chip">FP16</span>
+                    <span class="engine-status" data-engine-status="indextts2"></span>
+                  </div>
+                </div>
+
+                <div class="engine-card" data-engine="cosyvoice3" tabindex="0" role="radio" aria-checked="false">
+                  <div class="engine-card-top">
+                    <span class="engine-title">Fun-CosyVoice3</span>
+                    <span class="pill pill-emerald" data-i18n="engine.badge.lightweight">轻量极速</span>
+                  </div>
+                  <p class="engine-desc" data-i18n="engine.cosyvoice3.desc">仅需约 3.5 GB 显存即可高速推理，强抗环境底噪，适合轻薄本与入门显卡。</p>
+                  <div class="engine-meta">
+                    <span class="meta-chip">~3.5 GB VRAM</span>
+                    <span class="meta-chip">0.5B</span>
+                    <span class="engine-status" data-engine-status="cosyvoice3"></span>
+                  </div>
+                </div>
+
+                <div class="engine-card" data-engine="qwen" tabindex="0" role="radio" aria-checked="false">
+                  <div class="engine-card-top">
+                    <span class="engine-title">Qwen3-TTS</span>
+                    <span class="pill pill-slate" data-i18n="engine.badge.compact">小体积备选</span>
+                  </div>
+                  <p class="engine-desc" data-i18n="engine.qwen.desc">权重体积精简，支持参考音频英文转写辅助跨语种音色对齐。</p>
+                  <div class="engine-meta">
+                    <span class="meta-chip">~8 GB VRAM</span>
+                    <span class="meta-chip">1.7B</span>
+                    <span class="engine-status" data-engine-status="qwen"></span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Native select kept synced for accessibility & programmatic compatibility -->
+              <select id="tts-engine" class="sr-only" aria-hidden="true" tabindex="-1">
+                <option value="voxcpm">VoxCPM2</option>
+                <option value="indextts2">IndexTTS2</option>
+                <option value="cosyvoice3">Fun-CosyVoice3-0.5B</option>
+                <option value="qwen">Qwen3-TTS</option>
+              </select>
+              <span class="field-hint" data-i18n="step1.engine_hint">灰色卡片代表尚未下载模型权重，双击运行根目录 install_dependencies.bat 即可随时增装。</span>
+            </div>
+          </div>
+
+          <details class="info-drawer">
+            <summary data-i18n="step1.tips_summary">常见问题排查 & Antigravity AI 语音导演联动说明</summary>
+            <div class="info-drawer-body grid-2">
+              <div class="callout callout-amber">
+                <strong data-i18n="step1.help.mistakes_title">常见路径误区</strong>
+                <p data-i18n="step1.help.mistakes">1) 误填了 MO2\mods 子目录而非 MO2 根目录；2) 想转换的模组尚未在 MO2 左侧列表中勾选启用；3) 若填写了 CSV，请确认其编码为 UTF-8 且包含中文翻译列。</p>
+              </div>
+              <div class="callout callout-indigo">
+                <strong data-i18n="step1.help.agent_title">AI 语音导演全自动模式（可选）</strong>
+                <p data-i18n="step1.help.agent">所有语音均在本地显卡离线合成。若你使用 Google Antigravity 打开本项目目录，可直接唤醒内置 skyrim-voice-director 技能，由 Gemini 多模态听觉自动试听原声、筛除语气词并调优各角色克隆参数。</p>
+              </div>
+            </div>
+          </details>
+
+          <div class="section-footer">
+            <button type="button" id="btn-scan" class="btn-primary btn-lg">
+              <span class="btn-spinner hidden" id="scan-spinner" aria-hidden="true"></span>
+              <span id="btn-scan-label" data-i18n="step1.btn_scan">扫描 MO2 模组与语音</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 2: MOD SELECTION ==================== -->
+      <section id="step-mods" class="step">
+        <div class="surface-card">
+          <div class="section-header">
+            <div>
+              <h2 data-i18n="step2.title">选择需要生成中文配音的模组</h2>
+              <p class="section-sub" data-i18n="step2.subtitle">系统已按 MO2 优先级完成冲突消解，自动勾选已有中文翻译的散装语音模组。</p>
+            </div>
+            <button type="button" id="btn-back-to-config" class="btn-secondary" data-i18n="step2.btn_back">← 返回环境配置</button>
+          </div>
+
+          <div id="step2-mode-banner" class="banner banner-indigo" data-i18n="step2.intro">
+            当前使用 CSV 对照模式：仅转换匹配到中文文本的语音条目，低覆盖率模组建议先安装汉化。
+          </div>
+
+          <!-- Real-time Selection KPI & Legend -->
+          <div class="mod-overview-bar">
+            <div class="mod-kpis">
+              <div class="mini-stat">
+                <span class="mini-stat-label" data-i18n="step2.kpi.mods">已选模组</span>
+                <strong class="mini-stat-val" id="mod-kpi-selected">0</strong>
+              </div>
+              <div class="mini-stat">
+                <span class="mini-stat-label" data-i18n="step2.kpi.voices">预计匹配语音</span>
+                <strong class="mini-stat-val accent-text" id="mod-kpi-voices">0</strong>
+              </div>
+              <div class="mini-stat">
+                <span class="mini-stat-label" data-i18n="step2.kpi.eta">预计耗时</span>
+                <strong class="mini-stat-val" id="mod-kpi-eta">—</strong>
+              </div>
+            </div>
+            <div class="coverage-legend">
+              <span class="coverage-badge coverage-good" data-i18n="step2.legend.good">≥80% 汉化充足</span>
+              <span class="coverage-badge coverage-warn" data-i18n="step2.legend.warn">30–79% 部分汉化</span>
+              <span class="coverage-badge coverage-bad" data-i18n="step2.legend.bad">&lt;30% 缺少汉化</span>
+            </div>
+          </div>
+
+          <!-- Search & Filter Toolbar -->
+          <div class="toolbar">
+            <div class="search-box">
+              <span class="search-icon" aria-hidden="true">🔎</span>
+              <input id="mod-search" type="text" placeholder="输入模组名快速筛选…" data-i18n-attr="placeholder:step2.search_ph">
+            </div>
+            <label class="toggle-chip">
+              <input type="checkbox" id="mod-only-translated">
+              <span data-i18n="step2.only_translated">仅显示有中文覆盖的模组</span>
+            </label>
+          </div>
+
+          <div class="mod-groups-stack">
+            <details class="mod-accordion" open>
+              <summary>
+                <span class="acc-title" data-i18n="step2.group.loose">散装音频模组（推荐 · 已自动勾选有汉化项）</span>
+                <span class="group-stats" data-group="loose"></span>
+              </summary>
+              <div class="group-toolbar">
+                <button type="button" class="btn-ghost btn-sm btn-select-all" data-group="loose" data-i18n="step2.btn_select_all">全选当前可见</button>
+                <button type="button" class="btn-ghost btn-sm btn-deselect-all" data-group="loose" data-i18n="step2.btn_deselect_all">取消全选</button>
+              </div>
+              <div id="group-loose" class="mod-list-body"></div>
+            </details>
+
+            <details class="mod-accordion">
+              <summary>
+                <span class="acc-title" data-i18n="step2.group.bsa">BSA 归档音频模组（按需勾选自动解包）</span>
+                <span class="group-stats" data-group="bsa"></span>
+              </summary>
+              <div class="group-toolbar">
+                <button type="button" class="btn-ghost btn-sm btn-select-all" data-group="bsa" data-i18n="step2.btn_select_all">全选当前可见</button>
+                <button type="button" class="btn-ghost btn-sm btn-deselect-all" data-group="bsa" data-i18n="step2.btn_deselect_all">取消全选</button>
+              </div>
+              <div id="group-bsa" class="mod-list-body"></div>
+            </details>
+
+            <details id="details-dbvo" class="mod-accordion">
+              <summary>
+                <span class="acc-title" data-i18n="step2.group.dbvo">DBVO 龙裔主角配音包</span>
+                <span class="group-stats" data-group="dbvo"></span>
+              </summary>
+              <div class="group-toolbar">
+                <button type="button" class="btn-ghost btn-sm btn-select-all" data-group="dbvo" data-i18n="step2.btn_select_all">全选当前可见</button>
+                <button type="button" class="btn-ghost btn-sm btn-deselect-all" data-group="dbvo" data-i18n="step2.btn_deselect_all">取消全选</button>
+              </div>
+              <div id="group-dbvo" class="mod-list-body"></div>
+            </details>
+
+            <details id="details-fx" class="mod-accordion">
+              <summary>
+                <span class="acc-title" data-i18n="step2.group.fx">sound/fx 场景与触发式语音模组</span>
+                <span class="group-stats" data-group="fx"></span>
+              </summary>
+              <div class="group-toolbar">
+                <button type="button" class="btn-ghost btn-sm btn-select-all" data-group="fx" data-i18n="step2.btn_select_all">全选当前可见</button>
+                <button type="button" class="btn-ghost btn-sm btn-deselect-all" data-group="fx" data-i18n="step2.btn_deselect_all">取消全选</button>
+              </div>
+              <div id="group-fx" class="mod-list-body"></div>
+            </details>
+
+            <details class="mod-accordion">
+              <summary>
+                <span class="acc-title" data-i18n="step2.group.vanilla">原版游戏语音包 (Voices_en0.bsa · 体量较大)</span>
+                <span class="group-stats" data-group="vanilla"></span>
+              </summary>
+              <div class="group-toolbar">
+                <button type="button" class="btn-ghost btn-sm btn-select-all" data-group="vanilla" data-i18n="step2.btn_select_all">全选当前可见</button>
+                <button type="button" class="btn-ghost btn-sm btn-deselect-all" data-group="vanilla" data-i18n="step2.btn_deselect_all">取消全选</button>
+              </div>
+              <div id="group-vanilla" class="mod-list-body"></div>
+            </details>
+          </div>
+
+          <div class="section-footer split-footer">
+            <button type="button" id="btn-step2-back-bottom" class="btn-secondary" data-i18n="step2.btn_back">← 返回环境配置</button>
+            <button type="button" id="btn-review" class="btn-primary btn-lg">
+              <span class="btn-spinner hidden" id="review-spinner" aria-hidden="true"></span>
+              <span id="btn-review-label" data-i18n="step2.btn_review">下一步：审阅台词与角色调音 →</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 3: VOICE REVIEW & VOICE LAB ==================== -->
+      <section id="step-review" class="step">
+        <div class="surface-card">
+          <div class="section-header">
+            <div>
+              <h2 data-i18n="step3.title">审阅语音清单 & 角色音色实验室</h2>
+              <p class="section-sub" data-i18n="step3.subtitle">舞台括号动作（如 (叹气)、*轻笑*）已自动剥离不朗读；点击任意语音组右侧「调音试听」可单独微调角色声线。</p>
+            </div>
+            <div class="action-bar">
+              <button type="button" id="btn-back-to-mods" class="btn-secondary" data-i18n="step3.btn_back">← 返回模组选择</button>
+              <button type="button" id="btn-review-global-lab" class="btn-secondary">
+                <span>🎛️</span>
+                <span data-i18n="step1.btn_global_profile">全局默认克隆参数</span>
+              </button>
+              <button type="button" id="btn-start-process" class="btn-primary">
+                <span>✨</span>
+                <span data-i18n="step3.btn_start">开始批量合成配音</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 4-Card KPI Strip -->
+          <div class="kpi-grid">
+            <div class="kpi-card kpi-indigo">
+              <span class="kpi-label" data-i18n="step3.kpi.to_gen">本次待合成</span>
+              <strong class="kpi-value" id="kpi-review-gen">0</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label" data-i18n="step3.kpi.user_skip">手动跳过</span>
+              <strong class="kpi-value" id="kpi-review-skip">0</strong>
+            </div>
+            <div class="kpi-card kpi-amber">
+              <span class="kpi-label" data-i18n="step3.kpi.filter_skip">规则自动过滤</span>
+              <strong class="kpi-value" id="kpi-review-filter">0</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label" data-i18n="step3.kpi.total">匹配总条目</span>
+              <strong class="kpi-value" id="kpi-review-total">0</strong>
+            </div>
+          </div>
+          <div id="review-summary" class="sr-only"></div>
+
+          <!-- Search + View Filter Pills + Expand/Collapse -->
+          <div class="toolbar review-toolbar">
+            <div class="search-box">
+              <span class="search-icon" aria-hidden="true">🔎</span>
+              <input id="review-search" type="text" placeholder="搜索文件名、VoiceType、ESP 插件名或中文台词…" data-i18n-attr="placeholder:step3.search_ph">
+            </div>
+            <div class="pill-tabs" id="review-filter-pills" role="tablist">
+              <button type="button" class="pill-tab active" data-filter="all" data-i18n="step3.pill.all">全部</button>
+              <button type="button" class="pill-tab" data-filter="gen" data-i18n="step3.pill.gen">待合成</button>
+              <button type="button" class="pill-tab" data-filter="filtered" data-i18n="step3.pill.filtered">自动过滤</button>
+              <button type="button" class="pill-tab" data-filter="skipped" data-i18n="step3.pill.skipped">手动跳过</button>
+            </div>
+            <div class="tree-controls">
+              <button type="button" id="btn-review-expand" class="btn-ghost btn-sm" data-i18n="step3.btn_expand_all">展开全部</button>
+              <button type="button" id="btn-review-collapse" class="btn-ghost btn-sm" data-i18n="step3.btn_collapse_all">折叠全部</button>
+            </div>
+          </div>
+
+          <!-- Collapsible CSV Filter Drawer -->
+          <details class="info-drawer compact-drawer">
+            <summary>
+              <span data-i18n="step3.filter_drawer_title">高级黑白名单规则 (Special.csv / Whitelist.csv)</span>
+              <span id="filter-summary" class="drawer-badge"></span>
+            </summary>
+            <div class="info-drawer-body">
+              <div class="toolbar filter-toolbar">
+                <span class="toolbar-label" data-i18n="step3.filter_label">持久化过滤表：</span>
+                <button id="btn-open-special" class="btn-secondary btn-sm" type="button" data-i18n="step3.btn_open_special">编辑 Special.csv（黑名单）</button>
+                <button id="btn-open-whitelist" class="btn-secondary btn-sm" type="button" data-i18n="step3.btn_open_whitelist">编辑 Whitelist.csv（强制白名单）</button>
+                <button id="btn-refresh-filter" class="btn-secondary btn-sm" type="button" data-i18n="step3.btn_refresh_filter">保存后重新应用规则</button>
+              </div>
+              <p class="drawer-note" data-i18n="step3.help.special">勾选右侧「跳过」不仅跳过本次合成，还会自动记录至 Special.csv 黑名单，下次重扫无需重复勾选。</p>
+            </div>
+          </details>
+
+          <div class="voice-table-frame">
+            <div id="voice-list-header" class="voice-row review-row voice-list-header">
+              <span data-i18n="step3.header_play">原声</span>
+              <span data-i18n="step3.header_file">语音文件名 (Stem)</span>
+              <span data-i18n="step3.header_text">清洗后待朗读中文台词</span>
+              <span data-i18n="step3.header_skip" data-i18n-attr="title:step3.header_skip_tooltip">跳过此句</span>
+            </div>
+            <div id="voice-list" class="voice-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 4: PROCESSING PIPELINE ==================== -->
+      <section id="step-process" class="step">
+        <div class="surface-card">
+          <div class="section-header">
+            <div>
+              <h2 data-i18n="step4.title">四级流水线正在合成中文配音</h2>
+              <p class="section-sub" data-i18n="step4.subtitle">已完成的批次会自动封包落盘，支持随时安全暂停并在下次启动时无缝续传。</p>
+            </div>
+            <div class="action-bar">
+              <button type="button" id="btn-pause" class="btn-primary" data-i18n="step4.btn_pause">安全暂停并保存进度</button>
+              <button type="button" id="btn-cancel" class="btn-danger-outline" data-i18n="step4.btn_cancel">终止并放弃会话</button>
+            </div>
+          </div>
+
+          <!-- Visual 4-Stage Pipeline Tracker -->
+          <div class="pipeline-stages" id="pipeline-stages">
+            <div class="stage-node active" data-stage="prepare">
+              <span class="stage-dot"></span>
+              <span data-i18n="step4.stage.prepare">1. 准备与回收</span>
+            </div>
+            <div class="stage-node" data-stage="generate">
+              <span class="stage-dot"></span>
+              <span data-i18n="step4.stage.generate">2. GPU 音色克隆</span>
+            </div>
+            <div class="stage-node" data-stage="lip">
+              <span class="stage-dot"></span>
+              <span data-i18n="step4.stage.lip">3. Runalip 口型</span>
+            </div>
+            <div class="stage-node" data-stage="pack">
+              <span class="stage-dot"></span>
+              <span data-i18n="step4.stage.pack">4. FUZ 封包部署</span>
+            </div>
+          </div>
+
+          <!-- Progress Hero -->
+          <div class="progress-card">
+            <div class="progress-head">
+              <div id="phase-indicator" class="phase-title" data-i18n="phase.prepare">正在准备音频队列与音色缓存…</div>
+              <div id="progress-percent-big" class="progress-pct">0.0%</div>
+            </div>
+            <div class="progress-track">
+              <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <progress id="progress-bar" class="sr-only" value="0" max="100"></progress>
+            <div id="progress-meta" class="sr-only"></div>
+
+            <div class="kpi-grid kpi-compact">
+              <div class="kpi-card">
+                <span class="kpi-label" data-i18n="step4.kpi.progress">完成进度</span>
+                <strong class="kpi-value" id="kpi-proc-count">0 / 0</strong>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label" data-i18n="step4.kpi.speed">合成速率</span>
+                <strong class="kpi-value" id="kpi-proc-speed">—</strong>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label" data-i18n="step4.kpi.elapsed">已用时间</span>
+                <strong class="kpi-value" id="kpi-proc-elapsed">00:00</strong>
+              </div>
+              <div class="kpi-card kpi-indigo">
+                <span class="kpi-label" data-i18n="step4.kpi.eta">预计剩余</span>
+                <strong class="kpi-value" id="kpi-proc-eta">—</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="terminal-frame">
+            <div class="terminal-bar">
+              <span class="term-dots"><i></i><i></i><i></i></span>
+              <span class="term-title">Live Pipeline Stream</span>
+            </div>
+            <div id="process-log" class="log"></div>
+          </div>
+
+          <details class="info-drawer compact-drawer">
+            <summary data-i18n="step4.legend.title">流水线后台保障机制</summary>
+            <div class="info-drawer-body">
+              <ul class="clean-list">
+                <li data-i18n="step4.legend.prepare">异步预解码英文参考音频，并按 (插件, 角色音色) 聚类以复用 GPU 显存特征缓存。</li>
+                <li data-i18n="step4.legend.generate">本地模型推理合成中文干声，自动执行 LUFS 响度对齐与特殊种族声学滤镜。</li>
+                <li data-i18n="step4.legend.lip">每满一批自动调用 Runalip 生成多音字纠偏后的 .lip 口型并多线程打包为 .fuz。</li>
+              </ul>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 5: COMPLETE ==================== -->
+      <section id="step-complete" class="step">
+        <div class="surface-card complete-card">
+          <div class="complete-hero">
+            <div class="complete-badge" aria-hidden="true">✓</div>
+            <div>
+              <h2 data-i18n="step5.title">中文配音合成完成</h2>
+              <p class="section-sub" data-i18n="step5.subtitle">所有生成的语音与口型文件已直接部署至 MO2 模组目录，启用即可进入天际体验！</p>
+            </div>
+          </div>
+
+          <div id="complete-summary" class="complete-stats-box"></div>
+
+          <div class="action-bar complete-actions">
+            <button type="button" id="btn-complete-preview" class="btn-primary">
+              <span>🎧</span>
+              <span data-i18n="step5.btn_inspect_qa">进入试听与异常质检面板</span>
+            </button>
+            <button type="button" id="btn-complete-showcase" class="btn-secondary">
+              <span>🌐</span>
+              <span data-i18n="preview.btn_export_showcase">导出对比试听网页</span>
+            </button>
+            <button type="button" id="btn-export-archive" class="btn-secondary">
+              <span>📦</span>
+              <span data-i18n="step5.btn_export_7z">打包导出独立 .7z 分享包</span>
+            </button>
+            <button type="button" id="btn-complete-restart" class="btn-ghost" data-i18n="step5.btn_new_batch">返回向导继续处理其它模组</button>
+          </div>
+          <p id="export-status" class="modal-status"></p>
+
+          <div class="activation-guide">
+            <h3 data-i18n="step5.activation.title">只需 3 步在 Mod Organizer 2 中生效：</h3>
+            <ol class="step-checklist">
+              <li data-i18n="step5.activation.step1">切换到 Mod Organizer 2 窗口，按键盘 F5 刷新模组列表。</li>
+              <li data-i18n="step5.activation.step3">在左侧栏找到并勾选 ChineseVoicePack_Auto，将其拖到左侧最底部以覆盖英文原声。</li>
+              <li data-i18n="step5.activation.step5">照常通过 SKSE 启动游戏，享受全中文沉浸配音！</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PREVIEW & QA INSPECTOR ==================== -->
+      <section id="step-preview" class="step">
+        <div class="surface-card">
+          <div class="section-header">
+            <div>
+              <h2 data-i18n="preview.title">已生成语音预览 & 智能质检工作台</h2>
+              <p class="section-sub" data-i18n="preview.subtitle">支持中英双语一键对比试听、按时长比自动筛查可疑条目、修改台词单句重制或彻底移除。</p>
+            </div>
+            <div class="action-bar">
+              <button type="button" id="btn-preview-back" class="btn-secondary" data-i18n="preview.btn_back">← 返回配音向导</button>
+              <button type="button" id="btn-preview-showcase" class="btn-secondary">
+                <span>🌐</span>
+                <span data-i18n="preview.btn_export_showcase">导出对比试听网页</span>
+              </button>
+              <button type="button" id="btn-preview-export" class="btn-primary">
+                <span>📦</span>
+                <span data-i18n="step5.btn_export_7z">打包导出独立 .7z 分享包</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="kpi-grid kpi-3">
+            <div class="kpi-card kpi-indigo">
+              <span class="kpi-label" data-i18n="preview.kpi.total">已生成语音总数</span>
+              <strong class="kpi-value" id="kpi-prev-total">0</strong>
+            </div>
+            <div class="kpi-card kpi-amber">
+              <span class="kpi-label" data-i18n="preview.kpi.suspect">疑似异常待复核</span>
+              <strong class="kpi-value" id="kpi-prev-suspect">0</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label" data-i18n="preview.kpi.edited">人工重制微调</span>
+              <strong class="kpi-value" id="kpi-prev-edited">0</strong>
+            </div>
+          </div>
+          <div id="preview-summary" class="banner banner-subtle"></div>
+
+          <div class="toolbar">
+            <div class="search-box">
+              <span class="search-icon" aria-hidden="true">🔎</span>
+              <input id="preview-search" type="text" placeholder="按文件名、角色音色、插件名或中文台词检索…" data-i18n-attr="placeholder:preview.search_ph">
+            </div>
+            <label class="toggle-chip toggle-chip-warn">
+              <input type="checkbox" id="preview-only-suspect">
+              <span data-i18n="preview.only_suspect">仅看疑似异常（时长偏差 / 极小体积）</span>
+            </label>
+            <div class="tree-controls">
+              <button type="button" id="btn-preview-expand" class="btn-ghost btn-sm" data-i18n="step3.btn_expand_all">展开全部</button>
+              <button type="button" id="btn-preview-collapse" class="btn-ghost btn-sm" data-i18n="step3.btn_collapse_all">折叠全部</button>
+            </div>
+          </div>
+
+          <div class="voice-table-frame">
+            <div id="preview-list" class="voice-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VOICE DESIGNER (FROM-SCRATCH VOICE DESIGN) ==================== -->
+      <section id="step-designer" class="step">
+        <div class="surface-card">
+          <div class="section-header">
+            <div>
+              <h2 data-i18n="designer.title">角色声线设计台 (Voice Designer)</h2>
+              <p class="section-sub" data-i18n="designer.subtitle">无需外部参考音频：基于千问 Qwen3-TTS VoiceDesign 与 VoxCPM2 从头塑造天际角色专属声线，多候选试音定妆后即可一键重铸任意 NPC 或为无原声模组配音。</p>
+            </div>
+            <button type="button" id="btn-designer-back" class="btn-secondary" data-i18n="studio.btn_back">← 返回配音向导</button>
+          </div>
+
+          <!-- 12 Skyrim Archetype Chips -->
+          <div class="field-group" style="margin-bottom: 1.1rem;">
+            <div class="field-label-row">
+              <label class="field-label" data-i18n="designer.archetypes_label">天际角色声线原型库（点击一键载入人设描述与试音定妆句）</label>
+              <span class="pill pill-indigo" data-i18n="designer.badge_lock">Design → Lock 定妆模式</span>
+            </div>
+            <div id="vd-archetype-grid" class="vd-archetype-grid"></div>
+          </div>
+
+          <div class="grid-2 studio-grid">
+            <div class="field-group">
+              <label for="vd-engine" class="field-label" data-i18n="designer.engine_label">声线设计模型 (Designer Model)</label>
+              <select id="vd-engine" class="select-input">
+                <option value="qwen_design">Qwen3-TTS VoiceDesign 1.7B（推荐 · 年龄质感与奇幻人设塑形极准）</option>
+                <option value="voxcpm">VoxCPM2 48kHz 零参考设计（超清采样 · 极速生成）</option>
+              </select>
+            </div>
+            <div class="grid-2" style="gap: 0.75rem;">
+              <div class="field-group">
+                <label for="vd-takes" class="field-label" data-i18n="designer.takes_label">单次候选组数</label>
+                <select id="vd-takes" class="select-input">
+                  <option value="3" selected>3 组不同声线种子（推荐）</option>
+                  <option value="2">2 组候选</option>
+                  <option value="4">4 组候选</option>
+                  <option value="1">1 组快速试音</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="vd-seed" class="field-label" data-i18n="designer.seed_label">起始随机种子 (Seed)</label>
+                <input id="vd-seed" class="text-input" type="number" value="42" min="1" max="999999">
+              </div>
+            </div>
+          </div>
+
+          <div class="field-group" style="margin-top: 0.85rem;">
+            <label for="vd-prompt" class="field-label" data-i18n="designer.prompt_label">自然语言声线特征描述（年龄、性别、音色颗粒度、共鸣、性格气质）</label>
+            <textarea id="vd-prompt" rows="3" class="text-area" placeholder="例如：二十六岁左右的年轻女性声音，音色清冷空灵且带有一丝知性微哑磁性，吐字优雅从容，语气带着高傲疏离与神秘威严感，音量适中自然。"></textarea>
+          </div>
+
+          <div class="grid-2 studio-grid" style="margin-top: 0.85rem;">
+            <div class="field-group">
+              <label for="vd-anchor" class="field-label" data-i18n="designer.anchor_label">试音定妆台词（建议使用 10–12 秒平和中音区句子，锁入音色池更稳）</label>
+              <input id="vd-anchor" class="text-input" type="text" value="星辰与奥术的轨迹早已注定。凡人，踏入冬堡学院之前，可曾想清追寻禁忌知识的代价？">
+            </div>
+            <div class="field-group">
+              <label for="vd-rec-control" class="field-label" data-i18n="designer.control_label">配套 VoxCPM2 默认导戏指令（定妆后批量配音自动继承）</label>
+              <input id="vd-rec-control" class="text-input" type="text" placeholder="例如：清冷知性、优雅从容且略带高傲疏离感的年轻女法师语气，音量适中自然不喊叫">
+            </div>
+          </div>
+
+          <div class="section-footer" style="justify-content: space-between; align-items: center;">
+            <span id="vd-status" class="modal-status" style="margin:0;"></span>
+            <button type="button" id="btn-vd-cast" class="btn-primary btn-lg">
+              <span>✨</span>
+              <span data-i18n="designer.btn_cast">从头生成候选角色声线</span>
+            </button>
+          </div>
+
+          <!-- Candidate Audition Cards -->
+          <div id="vd-candidates-wrap" class="vd-panel hidden">
+            <div class="vd-panel-head">
+              <strong data-i18n="designer.candidates_title">🎧 本轮试音候选（点击试听，满意后命名并存入专属声线库）</strong>
+            </div>
+            <div id="vd-candidates-list" class="vd-candidates-grid"></div>
+          </div>
+
+          <!-- Saved Voice Library -->
+          <div class="vd-panel" style="margin-top: 1.35rem;">
+            <div class="vd-panel-head">
+              <strong data-i18n="designer.library_title">🏛️ 已定妆专属角色声线库 (Designed Voice Library)</strong>
+              <span id="vd-library-count" class="pill pill-slate">0</span>
+            </div>
+            <div id="vd-library-list" class="vd-library-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VOICE STUDIO (UNVOICED MODS) ==================== -->
+      <section id="step-studio" class="step">
+        <div class="surface-card">
+          <div class="section-header">
+            <div>
+              <h2 data-i18n="studio.title">新台词配音工坊 (Voice Studio)</h2>
+              <p class="section-sub" data-i18n="studio.intro">专为无原声任务模组、自制随从打造：任选一段干声样本或录音目录，粘贴「文件名 + 台词」清单，一键批量生成语音、口型 (.lip) 并封包为游戏可直接读取的 .fuz 文件。</p>
+            </div>
+            <button type="button" id="btn-studio-back" class="btn-secondary" data-i18n="studio.btn_back">← 返回配音向导</button>
+          </div>
+
+          <div class="grid-2 studio-grid">
+            <div class="field-group">
+              <label for="studio-plugin" class="field-label" data-i18n="studio.plugin_label">目标插件文件名 (Plugin)</label>
+              <input id="studio-plugin" class="text-input" type="text" placeholder="MyCustomFollower.esp">
+            </div>
+            <div class="field-group">
+              <label for="studio-voicetype" class="field-label" data-i18n="studio.vt_label">角色音色目录名 (Voice Type)</label>
+              <input id="studio-voicetype" class="text-input" type="text" placeholder="FemaleUniqueMyFollower">
+            </div>
+            <div class="field-group">
+              <label for="studio-designed-select" class="field-label" data-i18n="studio.designed_label">优先选用已定妆专属声线（可选 · 免外部参考音频）</label>
+              <div class="input-with-action">
+                <select id="studio-designed-select" class="select-input">
+                  <option value="">— 使用右侧本地参考音频文件或录音目录 —</option>
+                </select>
+                <button type="button" id="btn-studio-open-designer" class="btn-secondary btn-sm" data-i18n="studio.btn_go_design">✨ 去设计新声线</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="studio-ref" class="field-label" data-i18n="studio.ref_label">或填写本地参考音色样本（单个音频文件或含多段录音的文件夹）</label>
+              <input id="studio-ref" class="text-input" type="text" placeholder="E:\Samples\serana_clean.wav">
+            </div>
+            <div class="field-group">
+              <label for="studio-control" class="field-label" data-i18n="studio.control_label">角色表演语气指令（可选 · 留空自动继承专属声线推荐风格）</label>
+              <input id="studio-control" class="text-input" type="text" placeholder="例如：清冷知性、优雅从容的年轻女法师语气，音量适中自然不喊叫">
+            </div>
+            <div class="field-group">
+              <label for="studio-outdir" class="field-label" data-i18n="studio.out_label">输出模组根目录（自动写入 sound/voice/&lt;插件&gt;/&lt;音色&gt;/*.fuz）</label>
+              <input id="studio-outdir" class="text-input" type="text" placeholder="G:\MO2\mods\MyFollower_CN_Voice">
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="studio-lines" class="field-label" data-i18n="studio.lines_label">台词脚本清单（每行一条：文件名 + Tab 或英文逗号 + 台词文本，# 开头为注释）</label>
+            <textarea id="studio-lines" rows="9" class="code-textarea" placeholder="myquest__000a1b2c_1	你好，龙裔，我等你很久了。&#10;myquest__000a1b2d_1	小心前面的机关陷阱！"></textarea>
+          </div>
+
+          <div class="section-footer">
+            <button type="button" id="btn-studio-run" class="btn-primary btn-lg">
+              <span>🚀</span>
+              <span data-i18n="studio.btn_run">批量合成新台词并封包 (.fuz + .lip)</span>
+            </button>
+          </div>
+
+          <div id="studio-result" class="banner banner-subtle hidden" style="margin-top: 1rem; white-space: pre-wrap;"></div>
+        </div>
+      </section>
+      </main>
+    </div>
   </div>
 
-  <header>
-    <h1 data-i18n="app.header">中文语音生成器</h1>
-    <nav id="stepper"></nav>
-  </header>
-
-  <main>
-    <!-- Step 1: Configuration -->
-    <section id="step-config" class="step active">
-      <h2 data-i18n="step1.title">步骤 1 — 配置</h2>
-      <label>
-        <span data-i18n="step1.mo2_label">MO2 目录</span>
-        <input id="mo2-path" type="text" placeholder="G:\JIZIYU\JIZIYU" data-i18n-attr="placeholder:step1.mo2_ph">
-      </label>
-      <label>
-        <span data-i18n="step1.csv_label">LazyVoiceFinder CSV</span>
-        <input id="csv-path" type="text" placeholder="G:\path\to\LazyVoiceFinder.csv" data-i18n-attr="placeholder:step1.csv_ph">
-      </label>
-      <label>
-        <span data-i18n="step1.engine_label">TTS 引擎 / TTS Engine</span>
-        <select id="tts-engine">
-          <option value="voxcpm">VoxCPM2 (推荐 / Recommended, ~8 GB VRAM)</option>
-          <option value="indextts2">IndexTTS2 (~6 GB VRAM)</option>
-          <option value="qwen">Qwen3-TTS (~8 GB VRAM)</option>
-          <option value="fish">Fish Speech S2 (~12 GB VRAM)</option>
-        </select>
-        <small class="hint" data-i18n="step1.engine_hint">未安装的引擎会被禁用。重新运行 install_dependencies.bat 即可添加（支持多选）。/ Disabled engines are not installed yet. Re-run install_dependencies.bat to add more (supports multi-select).</small>
-      </label>
-
-      <div class="help-block">
-        <h4 data-i18n="step1.help.title">字段说明</h4>
-        <ul>
-          <li data-i18n="step1.help.mo2">MO2 目录：Mod Organizer 2 的实例根目录，里面应该含有 mods/、profiles/ 等子文件夹。</li>
-          <li data-i18n="step1.help.csv">LazyVoiceFinder CSV：由 LazyVoiceFinder（Skyrim SE 模组）导出的中英文对照表，是中文文本的唯一来源。</li>
-          <li data-i18n="step1.help.engine">TTS 引擎：用于声音克隆的模型。VoxCPM2 显存占用最低且口型最自然；其它引擎按需选择。</li>
-        </ul>
-        <div class="mistake">
-          <strong data-i18n="step1.help.mistakes_title">常见错误</strong>
-          <p data-i18n="step1.help.mistakes">把 MO2 的 mods 子文件夹（而不是实例根目录）填进去；CSV 路径指向了空文件或英文版表；未先在 MO2 中启用对应模组就开始扫描。</p>
+  <!-- ==================== MODAL: EDIT & REGENERATE ==================== -->
+  <div id="edit-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content edit-modal-content">
+      <div class="modal-header">
+        <h3 data-i18n="modal.edit.title">修改中文台词并单句重新生成</h3>
+      </div>
+      <p class="modal-meta" id="edit-modal-meta"></p>
+      <p class="field-hint" style="margin-bottom:.5rem;" data-i18n="modal.edit.hint">支持直接调整标点停顿或谐音字以改善 TTS 断句与读音，提交后将自动重算 Runalip 口型并更新 .fuz。</p>
+      <textarea id="edit-text" rows="4" class="text-area"></textarea>
+      <div class="field-group" style="margin-top:.6rem;">
+        <label for="edit-style" class="field-label" data-i18n="modal.edit.style_label">单句临时语气覆盖（可选，留空继承角色默认风格）</label>
+        <input id="edit-style" class="text-input" type="text" placeholder="例如：克制着委屈与心痛、语调低落轻柔的少女语气" data-i18n-attr="placeholder:modal.edit.style_ph">
+      </div>
+      <div class="field-group" style="margin-top:.6rem;">
+        <label for="edit-splice" class="field-label" data-i18n="modal.edit.splice_label">前导原声笑声 / 叹气无损拼接秒数（可选，0 表示不拼接）</label>
+        <div class="input-with-action">
+          <input id="edit-splice" class="text-input" type="number" step="0.02" min="0" max="5" placeholder="0.00">
+          <button type="button" id="btn-detect-splice" class="btn-secondary btn-sm" data-i18n="modal.edit.btn_detect_splice">🔍 自动检测气口切点</button>
         </div>
       </div>
-
-      <button id="btn-scan" data-i18n="step1.btn_scan">扫描 MO2</button>
-      <button id="btn-preview-output" class="btn-secondary" data-i18n="step1.btn_preview_output">预览已生成的语音</button>
-    </section>
-
-    <!-- Preview: generated output voices (accessible without re-scan) -->
-    <section id="step-preview" class="step">
-      <h2 data-i18n="preview.title">预览已生成的语音</h2>
-      <div id="preview-summary" class="summary"></div>
-      <div class="toolbar">
-        <button id="btn-preview-back" class="btn-secondary" data-i18n="preview.btn_back">← 返回配置</button>
-        <input id="preview-search" placeholder="按文件名 / 语音类型 / 插件 / 文本搜索…" data-i18n-attr="placeholder:preview.search_ph">
-      </div>
-      <div id="preview-list" class="voice-list"></div>
-    </section>
-
-    <!-- Step 2: Mod Selection -->
-    <section id="step-mods" class="step">
-      <h2 data-i18n="step2.title">步骤 2 — 选择模组</h2>
-      <p class="help" data-i18n="step2.intro">
-        只有 CSV 中已有中文翻译的语音文件才能被转换。覆盖率过低的模组需要先补翻译。
-      </p>
-
-      <div class="help-block">
-        <ul>
-          <li data-i18n="step2.help.coverage">覆盖率徽章颜色：绿色 ≥80% 可放心生成；黄色 30–80% 部分缺翻译；红色 &lt;30% 几乎无中文文本，建议跳过。</li>
-          <li data-i18n="step2.help.vanilla">原版 BSA：Skyrim 自带的语音存档（Voices.bsa / Voices_en0.bsa）。生成后可让旁支 NPC 也说中文。</li>
-        </ul>
-        <div class="mistake">
-          <p data-i18n="step2.help.scale">提示：勾选过多模组会让本次批处理需要数小时。建议先用少量模组验证流程，再做完整批处理。</p>
-        </div>
-      </div>
-
-      <input id="mod-search" placeholder="筛选模组…" data-i18n-attr="placeholder:step2.search_ph">
-
-      <details open><summary><span data-i18n="step2.group.vanilla">原版游戏 BSA</span> <span class="group-stats" data-group="vanilla"></span></summary>
-        <div class="group-toolbar">
-          <button type="button" class="btn-secondary btn-select-all" data-group="vanilla" data-i18n="step2.btn_select_all">全选可见</button>
-          <button type="button" class="btn-secondary btn-deselect-all" data-group="vanilla" data-i18n="step2.btn_deselect_all">取消全选</button>
-        </div>
-        <div id="group-vanilla"></div>
-      </details>
-      <details open><summary><span data-i18n="step2.group.loose">含散装音频的模组（自动勾选）</span> <span class="group-stats" data-group="loose"></span></summary>
-        <div class="group-toolbar">
-          <button type="button" class="btn-secondary btn-select-all" data-group="loose" data-i18n="step2.btn_select_all">全选可见</button>
-          <button type="button" class="btn-secondary btn-deselect-all" data-group="loose" data-i18n="step2.btn_deselect_all">取消全选</button>
-        </div>
-        <div id="group-loose"></div>
-      </details>
-      <details><summary><span data-i18n="step2.group.bsa">仅 BSA 内含音频的模组</span> <span class="group-stats" data-group="bsa"></span></summary>
-        <div class="group-toolbar">
-          <button type="button" class="btn-secondary btn-select-all" data-group="bsa" data-i18n="step2.btn_select_all">全选可见</button>
-          <button type="button" class="btn-secondary btn-deselect-all" data-group="bsa" data-i18n="step2.btn_deselect_all">取消全选</button>
-        </div>
-        <div id="group-bsa"></div>
-      </details>
-
-      <button id="btn-review" data-i18n="step2.btn_review">下一步：审阅语音文件</button>
-    </section>
-
-    <!-- Step 3: Voice review -->
-    <section id="step-review" class="step">
-      <h2 data-i18n="step3.title">步骤 3 — 审阅语音文件</h2>
-
-      <div class="help-block">
-        <ul>
-          <li data-i18n="step3.help.special">Special.csv（屏蔽名单）：把不需要中文化的语音条目放入；常见用法是排除战吼、叹息、纯语气词等。</li>
-          <li data-i18n="step3.help.whitelist">Whitelist.csv（白名单）：按 (文件名, 语音类型, 插件) 三元组强制保留某条语音，即使它命中了过滤规则。</li>
-          <li data-i18n="step3.help.skip">勾选「跳过」= 当次不生成 + 自动写入 Special.csv 黑名单；下次刷新或重跑仍会跳过，无需重复勾选。</li>
-        </ul>
-      </div>
-
-      <div id="review-summary" class="summary"></div>
-      <div class="toolbar">
-        <button id="btn-back-to-mods" class="btn-secondary" data-i18n="step3.btn_back">← 返回模组选择</button>
-        <input id="review-search" placeholder="按文件名 / 语音类型 / 插件 / 文本搜索…" data-i18n-attr="placeholder:step3.search_ph">
-        <button id="btn-start-process" data-i18n="step3.btn_start">开始生成</button>
-      </div>
-      <div class="toolbar filter-toolbar">
-        <span class="toolbar-label" data-i18n="step3.filter_label">过滤规则：</span>
-        <button id="btn-open-special" class="btn-secondary" type="button" data-i18n="step3.btn_open_special">打开 Special.csv（屏蔽名单）</button>
-        <button id="btn-open-whitelist" class="btn-secondary" type="button" data-i18n="step3.btn_open_whitelist">打开 Whitelist.csv（白名单）</button>
-        <button id="btn-refresh-filter" class="btn-secondary" type="button" data-i18n="step3.btn_refresh_filter">编辑后重新应用</button>
-        <span id="filter-summary" class="toolbar-label"></span>
-      </div>
-      <div id="voice-list-header" class="voice-row review-row voice-list-header">
-        <span></span>
-        <span data-i18n="step3.header_file">文件</span>
-        <span data-i18n="step3.header_text">中文文本</span>
-        <span data-i18n="step3.header_skip" data-i18n-attr="title:step3.header_skip_tooltip" title="勾选 = 跳过此条 + 自动加入 Special.csv 黑名单（下次刷新或重跑都会跳过）">跳过 ➜ Special.csv</span>
-      </div>
-      <div id="voice-list" class="voice-list"></div>
-    </section>
-
-    <!-- Step 4: Processing -->
-    <section id="step-process" class="step">
-      <h2 data-i18n="step4.title">步骤 4 — 生成中</h2>
-
-      <div class="help-block">
-        <strong data-i18n="step4.legend.title">阶段说明</strong>
-        <ol>
-          <li data-i18n="step4.legend.prepare">准备：解包 BSA、拼接工作列表（通常 1–3 分钟）。</li>
-          <li data-i18n="step4.legend.generate">生成：调用 TTS 引擎合成中文语音，最耗时的一步（按文件数线性增长）。</li>
-          <li data-i18n="step4.legend.lip">口型：调用 Runalip 根据拼音生成 .lip 文件（每 500 条批处理一次）。</li>
-          <li data-i18n="step4.legend.pack">打包：WAV → XWM → FUZ，体积压缩 + 引擎可读格式。</li>
-          <li data-i18n="step4.legend.deploy">部署：把生成结果安装为 MO2 模组 ChineseVoicePack_Auto。</li>
-        </ol>
-      </div>
-
-      <div id="phase-indicator" class="phase"></div>
-      <progress id="progress-bar" value="0" max="100"></progress>
-      <div id="progress-meta"></div>
-      <div id="process-log" class="log"></div>
-      <button id="btn-pause" data-i18n="step4.btn_pause">暂停</button>
-      <button id="btn-cancel" data-i18n="step4.btn_cancel">取消</button>
-    </section>
-
-    <!-- Step 5: Complete -->
-    <section id="step-complete" class="step">
-      <h2 data-i18n="step5.title">步骤 5 — 完成</h2>
-      <div id="complete-summary"></div>
-      <div class="instructions">
-        <h3 data-i18n="step5.activation.title">在 MO2 中启用中文语音：</h3>
-        <ol>
-          <li data-i18n="step5.activation.step1">打开 Mod Organizer 2。</li>
-          <li data-i18n="step5.activation.step2">按 F5 刷新模组列表。</li>
-          <li data-i18n="step5.activation.step3">勾选左侧列表中的 ChineseVoicePack_Auto。</li>
-          <li data-i18n="step5.activation.step4">将该模组拖到左侧列表底部（确保它覆盖其它语音模组）。</li>
-          <li data-i18n="step5.activation.step5">通过 SKSE 启动游戏。</li>
-        </ol>
-      </div>
-    </section>
-
-    <!-- Edit-and-regenerate modal -->
-    <div id="edit-modal" class="modal hidden">
-      <div class="modal-content edit-modal-content">
-        <h3 data-i18n="modal.edit.title">编辑中文文本并重新生成</h3>
-        <p class="modal-meta" id="edit-modal-meta"></p>
-        <textarea id="edit-text" rows="4"></textarea>
-        <div class="modal-actions">
-          <button id="btn-regen-cancel" class="btn-secondary" data-i18n="modal.edit.btn_cancel">取消</button>
-          <button id="btn-regen-confirm" data-i18n="modal.edit.btn_confirm">重新生成</button>
-        </div>
-        <p id="edit-modal-status" class="modal-status"></p>
+      <p id="edit-modal-status" class="modal-status"></p>
+      <div class="modal-actions">
+        <button type="button" id="btn-regen-cancel" class="btn-secondary" data-i18n="modal.edit.btn_cancel">取消</button>
+        <button type="button" id="btn-regen-confirm" class="btn-primary" data-i18n="modal.edit.btn_confirm">立即重新合成此句</button>
       </div>
     </div>
+  </div>
 
-    <!-- Resume modal -->
-    <div id="resume-modal" class="modal hidden">
-      <div class="modal-content">
-        <h3 data-i18n="modal.resume.title">检测到未完成的会话</h3>
-        <p id="resume-details"></p>
-        <button id="btn-resume-continue" data-i18n="modal.resume.btn_continue">继续</button>
-        <button id="btn-resume-fresh" data-i18n="modal.resume.btn_fresh">从头开始</button>
+  <!-- ==================== MODAL: VOICE LAB ==================== -->
+  <div id="voicelab-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content voicelab-modal-content">
+      <div class="modal-header">
+        <div>
+          <h3 id="voicelab-title">🎛️ 角色音色克隆调优台</h3>
+          <p class="modal-meta" id="voicelab-subtitle"></p>
+        </div>
+      </div>
+
+      <div class="voicelab-section">
+        <h4 class="voicelab-sec-title" data-i18n="voicelab.sec1">1. 基础引擎与参考音频策略</h4>
+        <div class="grid-2">
+          <div class="field-group">
+            <label for="vl-ref-mode" class="field-label">音色参考策略 (Reference Mode)</label>
+            <select id="vl-ref-mode" class="select-input">
+              <option value="auto">智能自适应（常规/长句逐句保情绪，短句自动用音色池·推荐）</option>
+              <option value="per_line">逐句原声直接克隆 (保留单句呼吸起伏)</option>
+              <option value="voice_bank">强制使用黄金音色池</option>
+              <option value="designed">🎨 选用原创设计声线（重铸换声 · 不受原声录音质量限制）</option>
+            </select>
+          </div>
+          <div id="vl-designed-row" class="field-group hidden" style="grid-column: 1 / -1;">
+            <label for="vl-designed-select" class="field-label" data-i18n="voicelab.designed_select_label">绑定已定妆专属角色声线</label>
+            <div class="input-with-action">
+              <select id="vl-designed-select" class="select-input"></select>
+              <button type="button" id="btn-vl-open-designer" class="btn-secondary btn-sm" data-i18n="studio.btn_go_design">✨ 去设计新声线</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="vl-engine" class="field-label">角色引擎覆盖 (Engine Override)</label>
+            <select id="vl-engine" class="select-input">
+              <option value="">跟随向导全局引擎</option>
+              <option value="voxcpm">VoxCPM2 (48kHz + 风格指令)</option>
+              <option value="indextts2">IndexTTS2 (音色情绪分离)</option>
+              <option value="cosyvoice3">Fun-CosyVoice3-0.5B (极速抗噪)</option>
+              <option value="qwen">Qwen3-TTS</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="vl-cloning-mode" class="field-label" data-i18n="voicelab.cloning_mode_label">韵律克隆模式 (Prosody Mode)</label>
+            <select id="vl-cloning-mode" class="select-input">
+              <option value="controllable">可控风格克隆（推荐 · 纯正中文零洋腔 + 支持人设语气导戏）</option>
+              <option value="ultimate">原声韵律直刻（自动识别英文文本并复刻单句语调跳跃）</option>
+            </select>
+          </div>
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="vl-steps">VoxCPM2 采样精细度 (Steps)</label>
+              <span class="slider-badge" id="vl-steps-val">8</span>
+            </div>
+            <input id="vl-steps" type="range" min="6" max="20" step="2" value="8">
+          </div>
+        </div>
+      </div>
+
+      <div class="voicelab-section">
+        <h4 class="voicelab-sec-title" data-i18n="voicelab.sec2">2. 语速口型、情绪强度与声学特效</h4>
+        <div class="grid-2">
+          <div class="field-group">
+            <label for="vl-speed-mode" class="field-label">语速与口型策略</label>
+            <select id="vl-speed-mode" class="select-input">
+              <option value="fixed">固定语速倍率</option>
+              <option value="dynamic">自适应对齐英文原声时长 (0.9x–1.15x)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="vl-fx" class="field-label">声学环境 / 特殊种族滤镜 (Vocal FX)</label>
+            <select id="vl-fx" class="select-input">
+              <option value="none">关闭滤镜（保持纯净干声）</option>
+              <option value="auto">自动识别（尸鬼/幽灵/魔神/百夫长自动挂特效）</option>
+              <option value="helmet_muffled">封闭铁盔闷音 (Helmet Muffled)</option>
+              <option value="ghost_ethereal">幽灵 / 龙祭司空灵混响 (Ghost Ethereal)</option>
+              <option value="daedric_overlord">魔神低频威压重影 (Daedric Overlord)</option>
+              <option value="cave_reverb">洞穴大厅空间混响 (Cave Reverb)</option>
+            </select>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="vl-speed">固定语速倍率</label>
+              <span class="slider-badge"><span id="vl-speed-val">1.00</span>x</span>
+            </div>
+            <input id="vl-speed" type="range" min="0.80" max="1.25" step="0.05" value="1.00">
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="vl-cfg">VoxCPM2 CFG 音色贴合度</label>
+              <span class="slider-badge" id="vl-cfg-val">2.0</span>
+            </div>
+            <input id="vl-cfg" type="range" min="1.2" max="3.2" step="0.1" value="2.0">
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="vl-emo-alpha">IndexTTS2 原声情绪权重</label>
+              <span class="slider-badge" id="vl-emo-val">0.75</span>
+            </div>
+            <input id="vl-emo-alpha" type="range" min="0.0" max="1.0" step="0.05" value="0.75">
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="vl-reverb-mix">空间混响尾音强度 (Velvet IR Mix)</label>
+              <span class="slider-badge"><span id="vl-reverb-mix-val">1.00</span>x</span>
+            </div>
+            <input id="vl-reverb-mix" type="range" min="0.0" max="1.8" step="0.05" value="1.00">
+          </div>
+
+          <div class="checkbox-stack">
+            <label class="inline-check"><input type="checkbox" id="vl-lufs"> <span>自动对齐原版语音响度 (LUFS 音量平衡)</span></label>
+            <label class="inline-check"><input type="checkbox" id="vl-spatial-match" checked> <span>自适应还原原声空间混响尾音 &amp; 湿声免音色偏移</span></label>
+            <label class="inline-check"><input type="checkbox" id="vl-denoise"> <span>启用 ZipEnhancer 参考降噪（滤除环境底噪）</span></label>
+            <label class="inline-check"><input type="checkbox" id="vl-cn-anchor"> <span>启用 VoxCPM2 跨语种普通话音色锚点</span></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="voicelab-section">
+        <h4 class="voicelab-sec-title" data-i18n="voicelab.sec3">3. 自然语言表演指令 & 实时 A/B 试听</h4>
+        <div class="action-bar" style="margin-bottom:.45rem; flex-wrap:wrap; gap:.35rem;">
+          <button type="button" class="btn-ghost btn-sm vl-preset-btn" data-style="轻巧灵动、带着狡黠笑意与自然俏皮感的年轻少女语气，音量适中自然不喊叫">✨ 俏皮灵动少女</button>
+          <button type="button" class="btn-ghost btn-sm vl-preset-btn" data-style="低沉稳重、略带沧桑沙哑与冷幽默感的青年男低音，语气自然内敛">🛡️ 沉稳低沉男声</button>
+          <button type="button" class="btn-ghost btn-sm vl-preset-btn" data-style="温柔知性、语调舒缓亲切且富有表现力的成熟女声">🌙 温柔知性女声</button>
+          <button type="button" class="btn-ghost btn-sm vl-preset-btn" data-style="苍老威严、深沉缓慢且充满岁月厚重感的智者语气">🐉 沧桑威严智者</button>
+          <button type="button" class="btn-ghost btn-sm vl-preset-btn" data-style="英气飒爽、果决凌厉且中气十足的战斗语气，音量饱满不破音">⚔️ 飒爽凌厉战斗</button>
+          <button type="button" class="btn-ghost btn-sm vl-preset-btn" data-style="声音轻柔低落、克制着心痛与悲伤的柔和语气，音调自然下沉不尖细">💧 克制低落伤感</button>
+          <button type="button" class="btn-ghost btn-sm vl-preset-btn" data-style="">✕ 清空指令</button>
+        </div>
+        <div class="field-group">
+          <input id="vl-control" class="text-input" type="text" placeholder="留空保持中性自然声线；活泼/傲娇/俏皮角色可点击上方预设或描述语气特征">
+        </div>
+
+        <div id="vl-audition-box" class="audition-box hidden">
+          <div class="audition-head">
+            <strong data-i18n="voicelab.audition_head">🎧 挑选单句实时试听（写入临时缓存，不改动正式文件）</strong>
+          </div>
+          <select id="vl-sample-select" class="select-input"></select>
+          <div class="action-bar" style="margin-top:.65rem;">
+            <button type="button" id="btn-vl-audition" class="btn-primary btn-sm" data-i18n="voicelab.btn_audition">⚡ 用当前参数试合成</button>
+            <button type="button" id="btn-vl-play-orig" class="btn-secondary btn-sm" data-i18n="voicelab.btn_play_orig">▶ 听当前句英文原声</button>
+            <button type="button" id="btn-vl-play-gen" class="btn-secondary btn-sm" disabled data-i18n="voicelab.btn_play_latest">▶ 听最新合成</button>
+          </div>
+          <p id="vl-audition-status" class="modal-status"></p>
+
+          <div id="vl-history-wrap" class="audition-history hidden">
+            <div class="audition-history-head">
+              <span class="audition-history-title" data-i18n="voicelab.history_title">📋 试听对比记录（自动保留每次参数与音频，可随时回听并一键选用最佳方案）</span>
+              <button type="button" id="btn-vl-clear-history" class="btn-ghost btn-sm" data-i18n="voicelab.btn_clear_history">清空记录</button>
+            </div>
+            <div id="vl-history-list" class="audition-history-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" id="btn-vl-cancel" class="btn-secondary" data-i18n="voicelab.btn_close">取消关闭</button>
+        <button type="button" id="btn-vl-save" class="btn-primary" data-i18n="voicelab.btn_save">保存此克隆配置</button>
       </div>
     </div>
-  </main>
+  </div>
+
+  <!-- ==================== MODAL: EXPORT .7Z ==================== -->
+  <div id="export-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content edit-modal-content">
+      <div class="modal-header">
+        <h3 data-i18n="export.modal_title">打包导出独立 .7z 中文语音模组包</h3>
+      </div>
+      <p class="field-hint" style="margin-bottom:.75rem;" data-i18n="export.modal_desc">将选定插件的 .fuz 语音文件压缩为标准 MO2 / Vortex 可直接安装的 .7z 分享包（支持仅导出单个模组）。</p>
+      <div class="field-group" style="margin-bottom:.75rem;">
+        <label class="field-label" data-i18n="export.plugins_label">选择要打包的插件（留全选即打包全部）</label>
+        <div id="export-plugins-box" class="export-plugins-list"></div>
+      </div>
+      <div class="field-group">
+        <label for="export-archive-name" class="field-label" data-i18n="export.name_label">导出压缩包文件名</label>
+        <input id="export-archive-name" class="text-input" type="text" value="MySkyrimChineseVoicePack.7z">
+      </div>
+      <p id="export-modal-status" class="modal-status"></p>
+      <div class="modal-actions">
+        <button type="button" id="btn-export-cancel" class="btn-secondary" data-i18n="export.btn_cancel">取消</button>
+        <button type="button" id="btn-export-confirm" class="btn-primary" data-i18n="export.btn_confirm">开始压缩导出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: RESUME SESSION ==================== -->
+  <div id="resume-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content edit-modal-content">
+      <div class="modal-header">
+        <h3 data-i18n="modal.resume.title">检测到上次未完成的生成会话</h3>
+      </div>
+      <p id="resume-details" class="section-sub" style="margin: .5rem 0 1.25rem;"></p>
+      <div class="modal-actions">
+        <button type="button" id="btn-resume-fresh" class="btn-secondary" data-i18n="modal.resume.btn_fresh">放弃旧进度并重新选择</button>
+        <button type="button" id="btn-resume-continue" class="btn-primary" data-i18n="modal.resume.btn_continue">无缝继续上次进度</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

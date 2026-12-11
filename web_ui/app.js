@@ -33,6 +33,10 @@ const state = {
   lastAuditionOrig: "",
   lastAuditionGen: "",
   guideCollapsed: false,
+  vdArchetypes: [],
+  vdLibrary: [],
+  vdCandidates: [],
+  vdSelectedArchetype: "",
 };
 
 let I18N = { zh: {}, en: {} };
@@ -174,10 +178,13 @@ const STEPS = [
 function updateTopNavActive(stepId) {
   const isPreview = stepId === "step-preview";
   const isStudio = stepId === "step-studio";
-  const isWizard = !isPreview && !isStudio;
+  const isDesigner = stepId === "step-designer";
+  const isWizard = !isPreview && !isStudio && !isDesigner;
   document.getElementById("nav-wizard").classList.toggle("active", isWizard);
   document.getElementById("btn-preview-output").classList.toggle("active", isPreview);
   document.getElementById("nav-studio").classList.toggle("active", isStudio);
+  const designerTab = document.getElementById("nav-designer");
+  if (designerTab) designerTab.classList.toggle("active", isDesigner);
   document.getElementById("wizard-stepper-wrap").classList.toggle("hidden", !isWizard);
 }
 
@@ -237,7 +244,8 @@ function renderStepper(activeId) {
 document.getElementById("nav-wizard").addEventListener("click", () => {
   showStep(state.processing ? "step-process" : "step-config");
 });
-document.getElementById("nav-studio").addEventListener("click", () => {
+document.getElementById("nav-studio").addEventListener("click", async () => {
+  await refreshVoiceDesignLibrary();
   const mo2 = document.getElementById("mo2-path").value.trim();
   const outEl = document.getElementById("studio-outdir");
   if (mo2 && !outEl.value.trim()) {
@@ -245,6 +253,24 @@ document.getElementById("nav-studio").addEventListener("click", () => {
   }
   showStep("step-studio");
 });
+const navDesignerBtn = document.getElementById("nav-designer");
+if (navDesignerBtn) {
+  navDesignerBtn.addEventListener("click", async () => {
+    await initVoiceDesigner();
+    showStep("step-designer");
+  });
+}
+const designerBackBtn = document.getElementById("btn-designer-back");
+if (designerBackBtn) {
+  designerBackBtn.addEventListener("click", () => showStep("step-config"));
+}
+const studioOpenDesignerBtn = document.getElementById("btn-studio-open-designer");
+if (studioOpenDesignerBtn) {
+  studioOpenDesignerBtn.addEventListener("click", async () => {
+    await initVoiceDesigner();
+    showStep("step-designer");
+  });
+}
 document.getElementById("btn-studio-back").addEventListener("click", () => showStep("step-config"));
 document.getElementById("btn-back-to-config").addEventListener("click", () => showStep("step-config"));
 document.getElementById("btn-step2-back-bottom").addEventListener("click", () => showStep("step-config"));
@@ -1262,6 +1288,13 @@ function buildVoiceRow(item) {
     badge.textContent = t("step3.badge.stage_stripped", { notes: item.stage_notes.join("/") });
     textWrap.appendChild(badge);
   }
+  if (item.script_pitfalls && item.script_pitfalls.length) {
+    const pfBadge = document.createElement("span");
+    pfBadge.className = "pitfall-badge";
+    pfBadge.textContent = `⚠ ${item.script_pitfalls[0].label}`;
+    pfBadge.title = item.script_pitfalls.map(p => `${p.label}：${p.advice}`).join("\n");
+    textWrap.appendChild(pfBadge);
+  }
   const textSpan = document.createElement("span");
   textSpan.className = "row-text-content";
   textSpan.textContent = item.chinese_text || t("step3.no_text");
@@ -1394,6 +1427,8 @@ function resolveCurrentProfile(plugin, voice_type, isDefault) {
     speed_mode: "fixed",
     speed: 1.0,
     fx_preset: "none",
+    reverb_mix: 1.0,
+    spatial_match: true,
     loudness_match: true,
     ...(state.profiles.default || {}),
   };
@@ -1402,10 +1437,19 @@ function resolveCurrentProfile(plugin, voice_type, isDefault) {
   return { ...def, ...((state.profiles.profiles && state.profiles.profiles[k]) || {}) };
 }
 
+function syncVoiceLabDesignedVisibility() {
+  const row = document.getElementById("vl-designed-row");
+  const mode = document.getElementById("vl-ref-mode").value;
+  if (row) row.classList.toggle("hidden", mode !== "designed");
+}
+
 function readVoiceLabForm() {
+  const refMode = document.getElementById("vl-ref-mode").value;
+  const designedSel = document.getElementById("vl-designed-select");
   return {
     engine: document.getElementById("vl-engine").value,
-    reference_mode: document.getElementById("vl-ref-mode").value,
+    reference_mode: refMode,
+    designed_voice_id: (refMode === "designed" && designedSel) ? (designedSel.value || "") : "",
     cloning_mode: document.getElementById("vl-cloning-mode").value || "controllable",
     speed_mode: document.getElementById("vl-speed-mode").value,
     speed: parseFloat(document.getElementById("vl-speed").value) || 1.0,
@@ -1413,6 +1457,8 @@ function readVoiceLabForm() {
     inference_timesteps: parseInt(document.getElementById("vl-steps").value, 10) || 10,
     emotion_alpha: parseFloat(document.getElementById("vl-emo-alpha").value) ?? 0.75,
     fx_preset: document.getElementById("vl-fx").value,
+    reverb_mix: parseFloat((document.getElementById("vl-reverb-mix") || {}).value) ?? 1.0,
+    spatial_match: document.getElementById("vl-spatial-match") ? document.getElementById("vl-spatial-match").checked : true,
     denoise: document.getElementById("vl-denoise").checked,
     use_cn_anchor: document.getElementById("vl-cn-anchor").checked,
     loudness_match: document.getElementById("vl-lufs").checked,
@@ -1423,6 +1469,11 @@ function readVoiceLabForm() {
 
 function applyProfileToVoiceLabForm(prof) {
   document.getElementById("vl-ref-mode").value = prof.reference_mode || "auto";
+  const designedSel = document.getElementById("vl-designed-select");
+  if (designedSel && prof.designed_voice_id) {
+    designedSel.value = prof.designed_voice_id;
+  }
+  syncVoiceLabDesignedVisibility();
   document.getElementById("vl-cloning-mode").value = prof.cloning_mode || "controllable";
   document.getElementById("vl-engine").value = prof.engine || "";
   document.getElementById("vl-speed-mode").value = prof.speed_mode || "fixed";
@@ -1439,6 +1490,14 @@ function applyProfileToVoiceLabForm(prof) {
   document.getElementById("vl-emo-alpha").value = emo;
   document.getElementById("vl-emo-val").textContent = emo.toFixed(2);
   document.getElementById("vl-fx").value = prof.fx_preset || "none";
+  const rmix = Number(prof.reverb_mix ?? 1.0);
+  const rmixEl = document.getElementById("vl-reverb-mix");
+  if (rmixEl) {
+    rmixEl.value = rmix;
+    document.getElementById("vl-reverb-mix-val").textContent = rmix.toFixed(2);
+  }
+  const spMatchEl = document.getElementById("vl-spatial-match");
+  if (spMatchEl) spMatchEl.checked = prof.spatial_match !== false;
   document.getElementById("vl-denoise").checked = !!prof.denoise;
   document.getElementById("vl-cn-anchor").checked = !!prof.use_cn_anchor;
   document.getElementById("vl-lufs").checked = prof.loudness_match !== false;
@@ -1451,6 +1510,7 @@ function profilesMatch(a, b) {
   return (
     (a.engine || "") === (b.engine || "") &&
     (a.reference_mode || "auto") === (b.reference_mode || "auto") &&
+    (a.designed_voice_id || "") === (b.designed_voice_id || "") &&
     (a.cloning_mode || "controllable") === (b.cloning_mode || "controllable") &&
     (a.speed_mode || "fixed") === (b.speed_mode || "fixed") &&
     Math.abs(Number(a.speed ?? 1.0) - Number(b.speed ?? 1.0)) < 0.01 &&
@@ -1458,6 +1518,8 @@ function profilesMatch(a, b) {
     parseInt(a.inference_timesteps ?? 10, 10) === parseInt(b.inference_timesteps ?? 10, 10) &&
     Math.abs(Number(a.emotion_alpha ?? 0.75) - Number(b.emotion_alpha ?? 0.75)) < 0.02 &&
     (a.fx_preset || "none") === (b.fx_preset || "none") &&
+    Math.abs(Number(a.reverb_mix ?? 1.0) - Number(b.reverb_mix ?? 1.0)) < 0.03 &&
+    Boolean(a.spatial_match !== false) === Boolean(b.spatial_match !== false) &&
     Boolean(a.denoise) === Boolean(b.denoise) &&
     Boolean(a.use_cn_anchor) === Boolean(b.use_cn_anchor) &&
     Boolean(a.loudness_match !== false) === Boolean(b.loudness_match !== false) &&
@@ -1484,8 +1546,8 @@ function buildTakeChips(take) {
   const engCode = take.engine || p.engine || state.config.tts_engine || "voxcpm";
   chips.push({ text: engMap[engCode] || engCode, accent: true });
 
-  const refLabels = { auto: "智能参考", voice_bank: "强制音色池", per_line: "逐句克隆" };
-  chips.push({ text: refLabels[p.reference_mode || "auto"] || p.reference_mode });
+  const refLabels = { auto: "智能参考", voice_bank: "强制音色池", per_line: "逐句克隆", designed: "原创声线" };
+  chips.push({ text: refLabels[p.reference_mode || "auto"] || p.reference_mode, accent: p.reference_mode === "designed" });
   if (p.cloning_mode === "ultimate") {
     chips.push({ text: "原声韵律直刻", accent: true });
   }
@@ -1682,7 +1744,7 @@ function currentSelectedSampleSourcePath() {
 
 async function openVoiceLab(ctx) {
   await saveConfig();
-  await loadVoiceProfiles();
+  await Promise.all([loadVoiceProfiles(), refreshVoiceDesignLibrary()]);
   state.voiceLabContext = ctx;
   const prof = resolveCurrentProfile(ctx.plugin || "", ctx.voice_type || "", !!ctx.isDefault);
 
@@ -1722,13 +1784,16 @@ async function openVoiceLab(ctx) {
   document.getElementById("voicelab-modal").classList.remove("hidden");
 }
 
-["vl-speed", "vl-cfg", "vl-emo-alpha", "vl-steps"].forEach(id => {
-  document.getElementById(id).addEventListener("input", (e) => {
+["vl-speed", "vl-cfg", "vl-emo-alpha", "vl-steps", "vl-reverb-mix"].forEach(id => {
+  const sliderEl = document.getElementById(id);
+  if (!sliderEl) return;
+  sliderEl.addEventListener("input", (e) => {
     const map = {
       "vl-speed": ["vl-speed-val", 2],
       "vl-cfg": ["vl-cfg-val", 1],
       "vl-emo-alpha": ["vl-emo-val", 2],
       "vl-steps": ["vl-steps-val", 0],
+      "vl-reverb-mix": ["vl-reverb-mix-val", 2],
     };
     const [labelId, digits] = map[id];
     document.getElementById(labelId).textContent = Number(e.target.value).toFixed(digits);
@@ -1736,11 +1801,30 @@ async function openVoiceLab(ctx) {
   });
 });
 
-["vl-ref-mode", "vl-cloning-mode", "vl-engine", "vl-speed-mode", "vl-fx", "vl-denoise", "vl-cn-anchor", "vl-lufs", "vl-control"].forEach(id => {
+["vl-ref-mode", "vl-designed-select", "vl-cloning-mode", "vl-engine", "vl-speed-mode", "vl-fx", "vl-spatial-match", "vl-denoise", "vl-cn-anchor", "vl-lufs", "vl-control"].forEach(id => {
   const el = document.getElementById(id);
   if (el) el.addEventListener("input", highlightMatchingAuditionTake);
-  if (el) el.addEventListener("change", highlightMatchingAuditionTake);
+  if (el) el.addEventListener("change", () => {
+    if (id === "vl-ref-mode") syncVoiceLabDesignedVisibility();
+    if (id === "vl-designed-select") {
+      const picked = state.vdLibrary.find(v => v.voice_id === el.value);
+      const ctrlEl = document.getElementById("vl-control");
+      if (picked && picked.recommended_control && ctrlEl && !ctrlEl.value.trim()) {
+        ctrlEl.value = picked.recommended_control;
+      }
+    }
+    highlightMatchingAuditionTake();
+  });
 });
+
+const vlOpenDesignerBtn = document.getElementById("btn-vl-open-designer");
+if (vlOpenDesignerBtn) {
+  vlOpenDesignerBtn.addEventListener("click", async () => {
+    document.getElementById("voicelab-modal").classList.add("hidden");
+    await initVoiceDesigner();
+    showStep("step-designer");
+  });
+}
 
 document.querySelectorAll(".vl-preset-btn").forEach(btn => {
   btn.addEventListener("click", () => {
@@ -2133,6 +2217,8 @@ function openEditModal(item) {
     `${item.plugin} / ${item.voice_type} / ${item.stem}`;
   document.getElementById("edit-text").value = item.chinese_text || "";
   document.getElementById("edit-style").value = item.style_override || "";
+  const spliceEl = document.getElementById("edit-splice");
+  if (spliceEl) spliceEl.value = item.splice_prefix_sec ? Number(item.splice_prefix_sec).toFixed(2) : "";
   document.getElementById("edit-modal-status").textContent = "";
   setEditModalBusy(false);
   document.getElementById("edit-modal").classList.remove("hidden");
@@ -2149,6 +2235,36 @@ function setEditModalBusy(busy) {
   document.getElementById("btn-regen-cancel").disabled = busy;
   document.getElementById("edit-text").disabled = busy;
   document.getElementById("edit-style").disabled = busy;
+  const spliceEl = document.getElementById("edit-splice");
+  if (spliceEl) spliceEl.disabled = busy;
+}
+
+const detectSpliceBtn = document.getElementById("btn-detect-splice");
+if (detectSpliceBtn) {
+  detectSpliceBtn.addEventListener("click", async () => {
+    const item = state.editingItem;
+    if (!item || !item.original_path) return;
+    detectSpliceBtn.disabled = true;
+    try {
+      const res = await fetch("/api/detect_splice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_path: item.original_path }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok && data.suggested_splice_sec != null) {
+        document.getElementById("edit-splice").value = Number(data.suggested_splice_sec).toFixed(2);
+        document.getElementById("edit-modal-status").textContent =
+          `✅ 检测到前导气口/笑声静音谷切点：${Number(data.suggested_splice_sec).toFixed(2)} 秒`;
+      } else {
+        document.getElementById("edit-modal-status").textContent = "ℹ 未检测到明显的前导独立气口停顿谷。";
+      }
+    } catch (err) {
+      document.getElementById("edit-modal-status").textContent = `检测失败: ${err}`;
+    } finally {
+      detectSpliceBtn.disabled = false;
+    }
+  });
 }
 
 document.getElementById("btn-regen-cancel").addEventListener("click", closeEditModal);
@@ -2162,6 +2278,9 @@ document.getElementById("btn-regen-confirm").addEventListener("click", () => {
     return;
   }
   const styleVal = document.getElementById("edit-style").value.trim();
+  const spliceEl = document.getElementById("edit-splice");
+  const spliceRaw = spliceEl ? spliceEl.value.trim() : "";
+  const spliceVal = spliceRaw !== "" ? parseFloat(spliceRaw) : null;
   setEditModalBusy(true);
   document.getElementById("edit-modal-status").textContent = "⏳ " + t("modal.edit.regenerating");
   socket.emit("regenerate_voice", {
@@ -2171,6 +2290,7 @@ document.getElementById("btn-regen-confirm").addEventListener("click", () => {
     plugin: item.plugin,
     new_text: newText,
     style_override: styleVal,
+    splice_prefix_sec: (spliceVal !== null && !Number.isNaN(spliceVal)) ? spliceVal : null,
   });
 });
 
@@ -2362,6 +2482,360 @@ document.getElementById("btn-export-confirm").addEventListener("click", async ()
   }
 });
 
+// ---------- Export Interactive Comparison HTML Showcase ----------
+async function exportComparisonShowcase(triggerBtn) {
+  const mo2 = state.config.mo2_path || document.getElementById("mo2-path").value.trim();
+  if (!mo2) {
+    showToast("⚠ " + t("preview.alert_mo2_first"));
+    return;
+  }
+  if (triggerBtn) triggerBtn.disabled = true;
+  showToast("⏳ 正在解码双语音频并构建对比试听网页…", 4000);
+  try {
+    const res = await fetch("/api/export_showcase", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mo2_path: mo2 }),
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      const msg = `✅ 已生成交互式对比试听网页（共 ${data.item_count} 条）：${data.html_path}`;
+      const outerStatus = document.getElementById("export-status");
+      if (outerStatus) outerStatus.textContent = msg;
+      showToast(msg, 7500);
+    } else {
+      showToast(`❌ 导出失败：${data.message || res.statusText}`, 5500);
+    }
+  } catch (err) {
+    showToast(`❌ 请求异常：${err}`, 5500);
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+["btn-preview-showcase", "btn-complete-showcase"].forEach(btnId => {
+  const el = document.getElementById(btnId);
+  if (el) el.addEventListener("click", () => exportComparisonShowcase(el));
+});
+
+// ---------- Voice Designer (From-Scratch Character Voice Design) ----------
+function syncDesignedVoiceDropdowns() {
+  const voices = state.vdLibrary || [];
+  const vlSel = document.getElementById("vl-designed-select");
+  if (vlSel) {
+    const prev = vlSel.value;
+    vlSel.innerHTML = "";
+    if (!voices.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "（声线库暂无角色，请先点击右侧「去设计新声线」）";
+      vlSel.appendChild(opt);
+    } else {
+      voices.forEach(v => {
+        const opt = document.createElement("option");
+        opt.value = v.voice_id;
+        opt.textContent = `${v.name} (${v.duration ? Number(v.duration).toFixed(1) + "s · " : ""}${v.designer_engine})`;
+        vlSel.appendChild(opt);
+      });
+      if (prev && voices.some(v => v.voice_id === prev)) vlSel.value = prev;
+    }
+  }
+
+  const stSel = document.getElementById("studio-designed-select");
+  if (stSel) {
+    const prev = stSel.value;
+    stSel.innerHTML = `<option value="">— 使用右侧本地参考音频文件或录音目录 —</option>`;
+    voices.forEach(v => {
+      const opt = document.createElement("option");
+      opt.value = v.voice_id;
+      opt.textContent = `🎨 ${v.name} (${v.designer_engine})`;
+      stSel.appendChild(opt);
+    });
+    if (prev && voices.some(v => v.voice_id === prev)) stSel.value = prev;
+  }
+}
+
+async function refreshVoiceDesignLibrary() {
+  try {
+    const res = await fetch("/api/voice_design/library");
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      state.vdLibrary = data.voices || [];
+      syncDesignedVoiceDropdowns();
+      renderVoiceDesignLibrary();
+    }
+  } catch {}
+}
+
+async function initVoiceDesigner() {
+  try {
+    const [pRes] = await Promise.all([
+      fetch("/api/voice_design/presets"),
+      refreshVoiceDesignLibrary(),
+    ]);
+    const pData = await pRes.json();
+    if (pRes.ok && pData.ok) {
+      state.vdArchetypes = pData.archetypes || [];
+      const engSel = document.getElementById("vd-engine");
+      if (engSel && pData.preferred_designer) {
+        engSel.value = pData.preferred_designer;
+      }
+      renderVoiceDesignArchetypes();
+      if (!document.getElementById("vd-prompt").value.trim() && state.vdArchetypes.length) {
+        selectVoiceDesignArchetype(state.vdArchetypes[0]);
+      }
+    }
+  } catch (err) {
+    console.warn("Voice designer init warning:", err);
+  }
+}
+
+function selectVoiceDesignArchetype(arch) {
+  state.vdSelectedArchetype = arch.id;
+  document.getElementById("vd-prompt").value = arch.design_prompt || "";
+  document.getElementById("vd-anchor").value = arch.anchor_text || "";
+  document.getElementById("vd-rec-control").value = arch.recommended_control || "";
+  document.querySelectorAll("#vd-archetype-grid .vd-chip").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.archId === arch.id);
+  });
+}
+
+function renderVoiceDesignArchetypes() {
+  const grid = document.getElementById("vd-archetype-grid");
+  if (!grid) return;
+  grid.innerHTML = "";
+  (state.vdArchetypes || []).forEach(arch => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "vd-chip" + (state.vdSelectedArchetype === arch.id ? " active" : "");
+    btn.dataset.archId = arch.id;
+    const title = document.createElement("span");
+    title.className = "vd-chip-title";
+    title.textContent = CURRENT_LANG === "en" ? arch.name_en : arch.name_zh;
+    const sub = document.createElement("span");
+    sub.className = "vd-chip-sub";
+    sub.textContent = CURRENT_LANG === "en" ? arch.name_zh : arch.name_en;
+    btn.append(title, sub);
+    btn.addEventListener("click", () => selectVoiceDesignArchetype(arch));
+    grid.appendChild(btn);
+  });
+}
+
+function renderVoiceDesignCandidates() {
+  const wrap = document.getElementById("vd-candidates-wrap");
+  const list = document.getElementById("vd-candidates-list");
+  if (!wrap || !list) return;
+  list.innerHTML = "";
+  if (!state.vdCandidates.length) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  const curArch = (state.vdArchetypes || []).find(a => a.id === state.vdSelectedArchetype);
+
+  state.vdCandidates.forEach(cand => {
+    const card = document.createElement("div");
+    card.className = "vd-candidate-card";
+
+    const top = document.createElement("div");
+    top.className = "vd-cand-top";
+
+    const left = document.createElement("div");
+    left.style.display = "flex";
+    left.style.alignItems = "center";
+    left.style.gap = "0.55rem";
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "play-btn";
+    playBtn.textContent = "▶";
+    playBtn.addEventListener("click", () => playAudio(cand.wav_path, playBtn));
+
+    const label = document.createElement("strong");
+    label.textContent = `候选 #${cand.take_index} (Seed ${cand.seed})`;
+    left.append(playBtn, label);
+
+    const meta = document.createElement("span");
+    meta.className = "vd-cand-meta";
+    const dur = cand.acoustics && cand.acoustics.duration ? `${cand.acoustics.duration}s` : "";
+    const dbfs = cand.acoustics && cand.acoustics.dbfs != null ? `${cand.acoustics.dbfs} dB` : "";
+    meta.textContent = [dur, dbfs].filter(Boolean).join(" · ");
+    top.append(left, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "vd-cand-actions";
+
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.className = "text-input";
+    const baseName = curArch ? curArch.name_zh : "天际原创角色";
+    nameInput.value = `${baseName}_S${cand.seed}`;
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn-primary btn-sm";
+    saveBtn.textContent = "★ 定妆入库";
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      try {
+        const res = await fetch("/api/voice_design/library", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            wav_path: cand.wav_path,
+            name: nameInput.value.trim() || baseName,
+            designer_engine: cand.designer_engine,
+            design_prompt: cand.design_prompt,
+            anchor_text: cand.anchor_text,
+            archetype_id: cand.archetype_id || state.vdSelectedArchetype || "",
+            recommended_control: document.getElementById("vd-rec-control").value.trim(),
+            recommended_fx: curArch ? curArch.recommended_fx : "none",
+            seed: cand.seed,
+          }),
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          showToast(`✅ 已定妆存入声线库：${data.voice.name}`);
+          await refreshVoiceDesignLibrary();
+        } else {
+          showToast(`❌ 保存失败：${data.message || res.statusText}`);
+        }
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    actions.append(nameInput, saveBtn);
+    card.append(top, actions);
+    list.appendChild(card);
+  });
+}
+
+function renderVoiceDesignLibrary() {
+  const list = document.getElementById("vd-library-list");
+  const cnt = document.getElementById("vd-library-count");
+  if (!list) return;
+  const voices = state.vdLibrary || [];
+  if (cnt) cnt.textContent = String(voices.length);
+  list.innerHTML = "";
+  if (!voices.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-hint";
+    empty.textContent = t("designer.library_empty");
+    list.appendChild(empty);
+    return;
+  }
+
+  voices.forEach(v => {
+    const row = document.createElement("div");
+    row.className = "vd-library-row";
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "play-btn";
+    playBtn.textContent = "▶";
+    playBtn.addEventListener("click", () => playAudio(v.wav_path, playBtn));
+
+    const info = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "vd-lib-title";
+    title.innerHTML = `${escapeHtml(v.name)} <span class="pill pill-indigo">${escapeHtml(v.designer_engine)}</span>`
+      + `<span class="vd-cand-meta">${v.duration ? Number(v.duration).toFixed(1) + "s" : ""} · ${v.dbfs != null ? v.dbfs + " dB" : ""}</span>`;
+    const sub = document.createElement("div");
+    sub.className = "vd-lib-sub";
+    sub.textContent = v.design_prompt || "";
+    sub.title = v.design_prompt || "";
+    info.append(title, sub);
+
+    const actions = document.createElement("div");
+    actions.className = "vd-lib-actions";
+
+    const useStudioBtn = document.createElement("button");
+    useStudioBtn.type = "button";
+    useStudioBtn.className = "btn-secondary btn-sm";
+    useStudioBtn.textContent = "→ 新台词工坊";
+    useStudioBtn.addEventListener("click", () => {
+      syncDesignedVoiceDropdowns();
+      const stSel = document.getElementById("studio-designed-select");
+      if (stSel) stSel.value = v.voice_id;
+      const stCtrl = document.getElementById("studio-control");
+      if (stCtrl && v.recommended_control) stCtrl.value = v.recommended_control;
+      showStep("step-studio");
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "take-del-btn";
+    delBtn.textContent = "×";
+    delBtn.title = "从声线库移除";
+    delBtn.addEventListener("click", async () => {
+      if (!confirm(`确认从专属声线库删除「${v.name}」吗？`)) return;
+      await fetch("/api/voice_design/library", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ voice_id: v.voice_id }),
+      });
+      await refreshVoiceDesignLibrary();
+    });
+
+    actions.append(useStudioBtn, delBtn);
+    row.append(playBtn, info, actions);
+    list.appendChild(row);
+  });
+}
+
+const vdCastBtn = document.getElementById("btn-vd-cast");
+if (vdCastBtn) {
+  vdCastBtn.addEventListener("click", async () => {
+    const statusEl = document.getElementById("vd-status");
+    const promptVal = document.getElementById("vd-prompt").value.trim();
+    if (!promptVal) {
+      statusEl.textContent = "⚠ 请先选择角色原型或输入声线特征描述。";
+      return;
+    }
+    vdCastBtn.disabled = true;
+    statusEl.textContent = "⏳ 正在调用本地语音设计模型从头塑造候选声线（首次唤醒约需 20–30 秒）…";
+    try {
+      const res = await fetch("/api/voice_design/cast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          design_prompt: promptVal,
+          anchor_text: document.getElementById("vd-anchor").value.trim(),
+          designer_engine: document.getElementById("vd-engine").value,
+          num_takes: parseInt(document.getElementById("vd-takes").value, 10) || 3,
+          base_seed: parseInt(document.getElementById("vd-seed").value, 10) || 42,
+          archetype_id: state.vdSelectedArchetype || "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        statusEl.textContent = `❌ 生成失败：${data.message || res.statusText}`;
+        return;
+      }
+      state.vdCandidates = data.candidates || [];
+      renderVoiceDesignCandidates();
+      statusEl.textContent = `✅ 已生成 ${state.vdCandidates.length} 组原创角色声线（模型: ${data.designer_engine}）`;
+      if (state.vdCandidates[0]) playAudio(state.vdCandidates[0].wav_path);
+    } catch (err) {
+      statusEl.textContent = `❌ 请求异常：${err}`;
+    } finally {
+      vdCastBtn.disabled = false;
+    }
+  });
+}
+
+const studioDesignedSel = document.getElementById("studio-designed-select");
+if (studioDesignedSel) {
+  studioDesignedSel.addEventListener("change", () => {
+    const picked = state.vdLibrary.find(v => v.voice_id === studioDesignedSel.value);
+    const ctrlEl = document.getElementById("studio-control");
+    if (picked && picked.recommended_control && ctrlEl && !ctrlEl.value.trim()) {
+      ctrlEl.value = picked.recommended_control;
+    }
+  });
+}
+
 // ---------- Voice Studio ----------
 document.getElementById("btn-studio-run").addEventListener("click", async () => {
   const btn = document.getElementById("btn-studio-run");
@@ -2371,13 +2845,17 @@ document.getElementById("btn-studio-run").addEventListener("click", async () => 
   outBox.textContent = "⏳ 正在批量合成新台词并生成 Runalip 口型与 FUZ 文件…";
 
   try {
+    const designedSel = document.getElementById("studio-designed-select");
+    const ctrlInput = document.getElementById("studio-control");
     const res = await fetch("/api/studio/synthesize", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         plugin: document.getElementById("studio-plugin").value.trim(),
         voice_type: document.getElementById("studio-voicetype").value.trim(),
+        designed_voice_id: designedSel ? designedSel.value : "",
         reference_path: document.getElementById("studio-ref").value.trim(),
+        control: ctrlInput ? ctrlInput.value.trim() : "",
         output_dir: document.getElementById("studio-outdir").value.trim(),
         lines_text: document.getElementById("studio-lines").value,
         engine: state.config.tts_engine,
@@ -2636,6 +3114,7 @@ document.addEventListener("keydown", (e) => {
   await enginesPromise;
   applyEngineAvailability();
   runDoctor(false);
+  refreshVoiceDesignLibrary();
   if (!state.config.mo2_path) {
     detectMo2Instances(true);
   }

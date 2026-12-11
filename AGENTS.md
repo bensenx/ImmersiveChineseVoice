@@ -4,7 +4,11 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-Chinese Voice Project is an automated toolkit that replaces English voice lines in **Skyrim SE/AE** (and any Skyrim mod) with AI-generated Chinese voiceovers. Supports **IndexTTS2**, **Qwen3-TTS**, **Fish Speech S2**, and **VoxCPM2** as TTS engines (voice cloning). The architecture is TTS-engine-agnostic via `tts_engine.py`.
+Chinese Voice Project (**Immersive Chinese Voice**) is an automated toolkit that replaces English voice lines in **Skyrim SE/AE** (MO2 mods, vanilla BSAs, DBVO player packs, `sound/fx`, and unrecorded mods) with AI-generated Chinese voiceovers.
+
+### Dual-Driven Architecture (Web UI Mainline + Antigravity Multimodal Skill)
+1. **Human Mode (`run_web_ui.bat` / `web_ui.py`)**: 100% offline-capable browser UI serving as the single mainline workflow (MO2/BSA/DBVO/FX scanning, direct ESP/ILSTRINGS parsing without CSV, Voice Designer from-scratch voice casting, Voice Lab per-speaker cloning tuner & A/B auditioning, Voice Studio, QA outlier inspector, interactive CN/EN comparison HTML export, and `.7z` pack export).
+2. **Agent Mode (`icv_ctl.py` + `.agents/skills/skyrim-voice-director/SKILL.md`)**: When opened in **Google Antigravity** (or compatible coding agents), activate the `skyrim-voice-director` skill. All voice synthesis runs locally (`voxcpm`, `qwen_design`, `indextts2`, `cosyvoice3`, `qwen`), while Gemini's native audio modality (`read_file` on decoded `.wav` files) acts as the Dubbing Director to triage grunts/laughs, cast from-scratch character voices ("Design-Then-Lock"), A/B tune speaker profiles (`voice_profiles.json`), audit QA outliers, export comparison HTML showcases (`icv_ctl.py export-showcase`), and pack releases.
 
 ## Architecture
 
@@ -12,16 +16,21 @@ Chinese Voice Project is an automated toolkit that replaces English voice lines 
 
 | Module | Files | Purpose |
 |--------|-------|---------|
-| **Voice Generation** | `generate_voice.py` | Main TTS pipeline: CSV → filter → TTS → LIP |
-| **Filtering** | `filter_logic.py`, `whitelist_logic.py` | Tone-word detection + whitelist override |
+| **MO2 & Agent Core** | `mo2_pipeline.py`, `icv_ctl.py`, `web_ui.py` | Mainline MO2/ESP/BSA dubbing pipeline, structured Agent CLI, and browser UI |
+| **Voice Design** | `voice_design.py` | From-scratch character voice casting ("Design-Then-Lock": `Qwen3-TTS-VoiceDesign` / `VoxCPM2` → `DesignedVoiceStore`) |
+| **Voice Profiles & FX** | `voice_profiles.py`, `voice_bank.py`, `audio_fx.py` | Per-VoiceType recipes (`voice_bank`, `auto`, `per_line`, `designed`), Voice Bank builder, Skyrim vocal FX & loudness |
+| **Showcase HTML** | `comparison_page.py` | Standalone offline CN/EN/Alternate interactive comparison web page (`export_comparison_html`) |
+| **Voice Studio** | `voice_studio.py` | Voice unrecorded lines using Voice Bank, uploaded audio, or Designed Voices |
+| **Voice Generation** | `generate_voice.py` | Legacy CSV TTS pipeline: CSV → filter → TTS → LIP |
+| **Filtering** | `filter_logic.py`, `whitelist_logic.py` | Tone-word detection, TTS script diagnostics, + whitelist override |
 | **FX Audio** | `tool_scan_fx_whisper.py`, `generate_fx_voice.py` | Whisper transcription + TTS for sound/fx |
 | **DBVO** | `generate_dbvo_voice.py` | DragonbornVoiceOver mod support |
 | **Packing** | `yakitori_pack.py` | WAV→WEM→FUZ + .7z release (supports `--plugin` filter) |
 | **Utilities** | `check_and_fix_missing.py`, `audit_english_files.py`, `tool_force_generate.py`, `fix_voice.py`, `fix_lip_duration.py` | Repair/completion tools |
-| **TTS Engine** | `tts_engine.py` | TTS abstraction (IndexTTS2 + Qwen3-TTS + Fish Speech S2 + VoxCPM2) |
+| **TTS Engine** | `tts_engine.py` | TTS abstraction (`voxcpm`, `qwen_design`, `indextts2`, `cosyvoice3`, `qwen`) |
 | **Comparison** | `compare_engines.py` | A/B engine comparison with HTML listening page |
 | **Shared Utils** | `utils.py` | Audio conversion, FUZ parsing, pinyin, file indexing |
-| **Pipeline** | `pipeline.py` | Unified orchestrator for all steps |
+| **Pipeline** | `pipeline.py` | Unified orchestrator for CSV steps |
 
 ### Python Environments
 

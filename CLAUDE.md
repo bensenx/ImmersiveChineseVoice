@@ -4,7 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Chinese Voice Project is an automated toolkit that replaces English voice lines in **Skyrim SE/AE** (and any Skyrim mod) with AI-generated Chinese voiceovers. Supports **IndexTTS2**, **Qwen3-TTS**, **Fish Speech S2**, and **VoxCPM2** as TTS engines (voice cloning). The architecture is TTS-engine-agnostic via `tts_engine.py`.
+Chinese Voice Project (**Immersive Chinese Voice**) is an automated toolkit that replaces English voice lines in **Skyrim SE/AE** (MO2 mods, vanilla BSAs, DBVO player packs, `sound/fx`, and unrecorded mods) with AI-generated Chinese voiceovers.
+
+- **Single Mainline Core**: `web_ui.py` (offline browser GUI) and `icv_ctl.py` (structured JSON CLI for AI agents) share `mo2_pipeline.py`, `voice_profiles.py`, `voice_design.py`, `comparison_page.py`, `voice_bank.py`, `audio_fx.py`, `mo2_integration/esp_parser.py`, and `voice_studio.py`.
+- **Agent Dubbing Director Skill**: `.agents/skills/skyrim-voice-director/SKILL.md` guides multimodal agents (Antigravity Gemini `read_file` on `.wav`) through closed-loop speaker tuning, "Design-Then-Lock" from-scratch character voice casting, QA ear-auditing, and interactive comparison HTML delivery without requiring any external cloud TTS API keys.
+- **Supported Local Engines (`tts_engine.py`)**: **VoxCPM2** (default, 48kHz + prompt cache + Chinese anchor + ZipEnhancer + style control + zero-ref design), **Qwen3-TTS-VoiceDesign** (`qwen_design`, natural-language timbre sculpting for the "Design-Then-Lock" workflow), **IndexTTS2** (subprocess worker + Voice Bank + 8D `emo_vector`), **Fun-CosyVoice3-0.5B** (`cosyvoice3`, ~3.5GB VRAM fast cross-lingual), and **Qwen3-TTS** (`qwen`, legacy Fish Speech S2 archived).
 
 ## Architecture
 
@@ -21,7 +25,9 @@ Chinese Voice Project is an automated toolkit that replaces English voice lines 
 | **TTS Engine** | `tts_engine.py` | TTS abstraction (IndexTTS2 + Qwen3-TTS + Fish Speech S2 + VoxCPM2) |
 | **Comparison** | `compare_engines.py` | A/B engine comparison with HTML listening page |
 | **Voice Bank** | `voice_bank.py` | Aggregated per-voice-type timbre reference |
-| **Voice Studio** | `voice_studio.py`, `scripts/make_voice_lines.py` | Voice *new* lines that have no original recording |
+| **Voice Design** | `voice_design.py` | From-scratch character voice casting ("Design-Then-Lock": `Qwen3-TTS-VoiceDesign` / `VoxCPM2` → `DesignedVoiceStore`) |
+| **Voice Studio** | `voice_studio.py`, `scripts/make_voice_lines.py` | Voice *new* lines that have no original recording (supports Voice Bank, audio uploads, or Designed Voices) |
+| **Showcase HTML** | `comparison_page.py` | Standalone offline CN/EN/Alternate interactive comparison web page (`icv_ctl.py export-showcase` / `/api/export_showcase`) |
 | **Shared Utils** | `utils.py` | Audio conversion, FUZ parsing, pinyin, file indexing |
 | **Pipeline** | `pipeline.py` | Unified orchestrator for all steps |
 
