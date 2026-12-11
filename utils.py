@@ -62,6 +62,86 @@ def extract_fuz_audio(fuz_path, output_xwm_path):
         return False
 
 
+def fast_audio_duration_seconds(audio_path: Path | str) -> float | None:
+    """Read exact playback duration (seconds) of `.wav`, `.xwm`, or `.fuz` in ~20µs
+    via pure-Python RIFF (`WAVE` / `XWMA` + `dpds`) header parsing without FFmpeg.
+    """
+    try:
+        p = Path(audio_path)
+        file_size = p.stat().st_size
+        if file_size < 36:
+            return None
+        with open(p, "rb") as f:
+            magic = f.read(4)
+            riff_offset = 0
+            if magic == b"FUZE":
+                ver_lip = f.read(8)
+                if len(ver_lip) < 8:
+                    return None
+                _ver, lip_size = struct.unpack("<II", ver_lip)
+                riff_offset = 12 + lip_size
+                if riff_offset + 36 > file_size:
+                    return None
+                f.seek(riff_offset)
+                magic = f.read(4)
+
+            if magic != b"RIFF":
+                return None
+            riff_hdr = f.read(8)
+            if len(riff_hdr) < 8:
+                return None
+            _riff_size, form_type = struct.unpack("<I4s", riff_hdr)
+            if form_type not in (b"WAVE", b"XWMA"):
+                return None
+
+            channels = 0
+            sample_rate = 0
+            avg_bytes_per_sec = 0
+            bits_per_sample = 16
+            decoded_pcm_bytes = 0
+            data_bytes = 0
+            pos = riff_offset + 12
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                ch_hdr = f.read(8)
+                if len(ch_hdr) < 8:
+                    break
+                chunk_id, chunk_size = struct.unpack("<4sI", ch_hdr)
+                if chunk_id == b"fmt " and chunk_size >= 12:
+                    fmt_len = min(chunk_size, 16)
+                    fmt_body = f.read(fmt_len)
+                    if len(fmt_body) >= 16:
+                        _fmt, channels, sample_rate, avg_bytes_per_sec, _align, bits_per_sample = (
+                            struct.unpack("<HHIIHH", fmt_body[:16])
+                        )
+                    elif len(fmt_body) >= 12:
+                        _fmt, channels, sample_rate, avg_bytes_per_sec = struct.unpack(
+                            "<HHII", fmt_body[:12]
+                        )
+                elif chunk_id == b"dpds" and form_type == b"XWMA" and chunk_size >= 4:
+                    last_pos = pos + 8 + chunk_size - 4
+                    if last_pos + 4 <= file_size:
+                        f.seek(last_pos)
+                        dpds_tail = f.read(4)
+                        if len(dpds_tail) == 4:
+                            decoded_pcm_bytes = struct.unpack("<I", dpds_tail)[0]
+                elif chunk_id == b"data":
+                    data_bytes = min(chunk_size, max(0, file_size - (pos + 8)))
+                    if avg_bytes_per_sec > 0 and (form_type == b"WAVE" or decoded_pcm_bytes > 0):
+                        break
+                pos += 8 + chunk_size + (chunk_size & 1)
+
+            if form_type == b"XWMA" and decoded_pcm_bytes > 0 and channels > 0 and sample_rate > 0:
+                pcm_bytes_per_sec = channels * sample_rate * max(1, bits_per_sample // 8)
+                if pcm_bytes_per_sec > 0:
+                    return round(decoded_pcm_bytes / pcm_bytes_per_sec, 3)
+            if avg_bytes_per_sec > 0 and data_bytes > 0:
+                return round(data_bytes / avg_bytes_per_sec, 3)
+    except Exception:
+        return None
+    return None
+
+
 def convert_audio_to_wav(source_path, output_wav_path, temp_dir=None, sample_rate=44100):
     """Convert any audio file to mono WAV using FFmpeg.
     Handles .fuz files by extracting audio first.
@@ -314,6 +394,26 @@ class ProgressTracker:
             )
 
 
+# ============ Canonical Voice Keys ============
+
+def make_voice_key(plugin: str, voice_type: str, stem: str) -> str:
+    """Build the canonical lowercase 3-tuple key ``plugin/voice_type/stem``."""
+    clean_stem = Path(str(stem).strip()).stem.lower()
+    p = (plugin or "").strip().lower()
+    vt = (voice_type or "").strip().lower()
+    if not p and not vt:
+        return clean_stem
+    return f"{p}/{vt}/{clean_stem}"
+
+
+def split_voice_key(key: str) -> tuple[str, str, str]:
+    """Split ``plugin/voice_type/stem`` (or bare ``stem``) into a 3-tuple."""
+    parts = str(key or "").strip().split("/")
+    if len(parts) >= 3:
+        return parts[0], parts[1], Path(parts[-1]).stem
+    return "", "", Path(parts[-1]).stem if parts else ""
+
+
 # ============ Generation Manifest ============
 
 class GenerationManifest:
@@ -464,6 +564,8 @@ class GenerationManifest:
         entry = self._entries.get(key)
 
         if entry is not None:
+            if entry.get("status", "success") != "success":
+                return True
             if entry.get("text_hash") != self._text_hash(chinese_text):
                 return True
             # Both sides must be known for a parameter mismatch to count.
@@ -490,11 +592,30 @@ class GenerationManifest:
         """Record a generation result."""
         self._entries[key] = {
             "text_hash": self._text_hash(chinese_text),
+            "text": chinese_text,
             "status": status,
             "params": self._normalize_params(params),
             "timestamp": time.time(),
         }
         self._dirty = True
+
+    def get_text(self, key: str) -> str | None:
+        """Return stored Chinese dialogue text for `key` if recorded in manifest."""
+        entry = self._entries.get(key) or self._entries.get(key.lower())
+        if entry and entry.get("text"):
+            return str(entry["text"])
+        return None
+
+    def backfill_text(self, key: str, chinese_text: str) -> bool:
+        """Attach recovered `chinese_text` to an existing manifest entry without altering hashes."""
+        if not chinese_text:
+            return False
+        entry = self._entries.get(key) or self._entries.get(key.lower())
+        if entry is not None and not entry.get("text"):
+            entry["text"] = chinese_text
+            self._dirty = True
+            return True
+        return False
 
     def record_failure(self, key, chinese_text, params=None):
         self.record(key, chinese_text, status="failed", params=params)

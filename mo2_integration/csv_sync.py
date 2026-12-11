@@ -6,19 +6,27 @@ import csv
 from pathlib import Path
 
 from mo2_integration.user_selections import UserSelections
+from utils import split_voice_key
 
 SPECIAL_HEADERS = ["File Name", "Voice Type", "Plugin", "State", "Dialogue 1 - English"]
 WHITELIST_HEADERS = ["File Name", "Voice Type", "Plugin"]
 
 
-def _read_existing(path: Path, key_col: str) -> tuple[list[str], dict[str, dict]]:
-    """Return (fieldnames, row_map keyed by File Name). Empty if file missing."""
+def _row_tuple_key(row: dict) -> str:
+    fn = (row.get("File Name") or "").strip()
+    vt = (row.get("Voice Type") or "").strip().lower()
+    pl = (row.get("Plugin") or "").strip().lower()
+    return f"{pl}/{vt}/{Path(fn).stem.lower()}" if (pl or vt) else fn
+
+
+def _read_existing(path: Path) -> tuple[list[str], dict[str, dict]]:
+    """Return (fieldnames, row_map keyed by canonical 3-tuple or bare stem)."""
     if not path.exists():
         return [], {}
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         fieldnames = list(reader.fieldnames or [])
-        rows = {row[key_col]: row for row in reader if row.get(key_col)}
+        rows = {_row_tuple_key(row): row for row in reader if row.get("File Name")}
     return fieldnames, rows
 
 
@@ -37,26 +45,34 @@ def sync_selections_to_csv(
 ) -> None:
     """Merge selections into the two CSV files. Existing non-matching rows preserved."""
     # --- Special.csv (skips) ---
-    existing_fields, existing = _read_existing(special_csv, "File Name")
+    existing_fields, existing = _read_existing(special_csv)
     fields = existing_fields or list(SPECIAL_HEADERS)
 
-    for stem, entry in list(selections._skipped.items()):
-        if stem not in existing:
-            existing[stem] = {k: "" for k in fields}
-        existing[stem]["File Name"] = stem
-        existing[stem]["Voice Type"] = entry.voice_type
-        existing[stem]["Plugin"] = entry.plugin
-        existing[stem]["State"] = entry.reason.value
+    for key, entry in list(selections._skipped.items()):
+        p, vt, bare_stem = split_voice_key(key)
+        vt_out = entry.voice_type or vt
+        pl_out = entry.plugin or p
+        map_key = f"{pl_out.lower()}/{vt_out.lower()}/{bare_stem.lower()}" if (pl_out or vt_out) else bare_stem
+        if map_key not in existing:
+            existing[map_key] = {k: "" for k in fields}
+        existing[map_key]["File Name"] = bare_stem
+        existing[map_key]["Voice Type"] = vt_out
+        existing[map_key]["Plugin"] = pl_out
+        existing[map_key]["State"] = entry.reason.value
     _write(special_csv, fields, list(existing.values()))
 
     # --- Whitelist.csv (force generate) ---
-    existing_fields, existing = _read_existing(whitelist_csv, "File Name")
+    existing_fields, existing = _read_existing(whitelist_csv)
     fields = existing_fields or list(WHITELIST_HEADERS)
 
-    for stem, entry in list(selections._force.items()):
-        if stem not in existing:
-            existing[stem] = {k: "" for k in fields}
-        existing[stem]["File Name"] = stem
-        existing[stem]["Voice Type"] = entry.voice_type
-        existing[stem]["Plugin"] = entry.plugin
+    for key, entry in list(selections._force.items()):
+        p, vt, bare_stem = split_voice_key(key)
+        vt_out = entry.voice_type or vt
+        pl_out = entry.plugin or p
+        map_key = f"{pl_out.lower()}/{vt_out.lower()}/{bare_stem.lower()}" if (pl_out or vt_out) else bare_stem
+        if map_key not in existing:
+            existing[map_key] = {k: "" for k in fields}
+        existing[map_key]["File Name"] = bare_stem
+        existing[map_key]["Voice Type"] = vt_out
+        existing[map_key]["Plugin"] = pl_out
     _write(whitelist_csv, fields, list(existing.values()))

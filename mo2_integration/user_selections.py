@@ -1,11 +1,19 @@
-"""Persistent skip/whitelist selections — survives across sessions."""
+"""Persistent skip/whitelist selections — survives across sessions.
+
+Supports canonical 3-tuple keys ``plugin/voice_type/stem`` so shared generic
+stems (e.g. ``dialoguegeneric__00013ef5_1`` across 20 voice types) can be
+controlled per-character without clobbering other speakers, while honouring
+legacy bare-stem entries seamlessly.
+"""
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+
+from utils import make_voice_key, split_voice_key
 
 
 class SelectionReason(str, Enum):
@@ -28,17 +36,27 @@ class SelectionEntry:
     @classmethod
     def from_dict(cls, d: dict) -> "SelectionEntry":
         return cls(
-            voice_type=d["voice_type"],
-            plugin=d["plugin"],
-            reason=SelectionReason(d["reason"]),
+            voice_type=d.get("voice_type", ""),
+            plugin=d.get("plugin", ""),
+            reason=SelectionReason(d.get("reason", SelectionReason.USER.value)),
         )
+
+
+def _selection_key(stem_or_key: str, voice_type: str = "", plugin: str = "") -> str:
+    raw = str(stem_or_key).strip()
+    if "/" in raw:
+        p, vt, s = split_voice_key(raw)
+        return make_voice_key(p, vt, s)
+    if plugin or voice_type:
+        return make_voice_key(plugin, voice_type, raw)
+    return Path(raw).stem
 
 
 class UserSelections:
     """Keeps skip and force-generate sets mutually exclusive and persists to JSON."""
 
     def __init__(self, path: Path):
-        self._path = path
+        self._path = Path(path)
         self._skipped: dict[str, SelectionEntry] = {}
         self._force: dict[str, SelectionEntry] = {}
 
@@ -58,7 +76,6 @@ class UserSelections:
                     for k, v in data.get("force_generate", {}).items()
                 }
             except (OSError, ValueError, KeyError):
-                # Corrupted file — start fresh
                 pass
         return obj
 
@@ -67,30 +84,63 @@ class UserSelections:
         data = {
             "skipped": {k: v.to_dict() for k, v in self._skipped.items()},
             "force_generate": {k: v.to_dict() for k, v in self._force.items()},
-            "last_updated": datetime.utcnow().isoformat(),
+            "last_updated": datetime.now(timezone.utc).isoformat(),
         }
-        self._path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        self._path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    def mark_skip(self, stem: str, voice_type: str, plugin: str, reason: SelectionReason) -> None:
-        self._force.pop(stem, None)
-        self._skipped[stem] = SelectionEntry(voice_type=voice_type, plugin=plugin, reason=reason)
+    def mark_skip(self, stem: str, voice_type: str = "", plugin: str = "",
+                  reason: SelectionReason = SelectionReason.USER) -> None:
+        if "/" in stem and not (voice_type or plugin):
+            plugin, voice_type, stem = split_voice_key(stem)
+        key = _selection_key(stem, voice_type, plugin)
+        self._force.pop(key, None)
+        if key != stem:
+            self._force.pop(stem, None)
+        self._skipped[key] = SelectionEntry(voice_type=voice_type, plugin=plugin, reason=reason)
 
-    def mark_force_generate(self, stem: str, voice_type: str, plugin: str, reason: SelectionReason) -> None:
-        self._skipped.pop(stem, None)
-        self._force[stem] = SelectionEntry(voice_type=voice_type, plugin=plugin, reason=reason)
+    def mark_force_generate(self, stem: str, voice_type: str = "", plugin: str = "",
+                            reason: SelectionReason = SelectionReason.USER) -> None:
+        if "/" in stem and not (voice_type or plugin):
+            plugin, voice_type, stem = split_voice_key(stem)
+        key = _selection_key(stem, voice_type, plugin)
+        self._skipped.pop(key, None)
+        if key != stem:
+            self._skipped.pop(stem, None)
+        self._force[key] = SelectionEntry(voice_type=voice_type, plugin=plugin, reason=reason)
 
-    def clear(self, stem: str) -> None:
-        self._skipped.pop(stem, None)
-        self._force.pop(stem, None)
+    def clear(self, stem: str, voice_type: str = "", plugin: str = "") -> None:
+        key = _selection_key(stem, voice_type, plugin)
+        self._skipped.pop(key, None)
+        self._force.pop(key, None)
+        bare = split_voice_key(stem)[2] if "/" in stem else stem
+        if not (voice_type or plugin):
+            self._skipped.pop(bare, None)
+            self._force.pop(bare, None)
 
-    def is_skipped(self, stem: str) -> bool:
-        return stem in self._skipped
+    def is_skipped(self, stem: str, voice_type: str = "", plugin: str = "") -> bool:
+        return self.get_skip_entry(stem, voice_type=voice_type, plugin=plugin) is not None
 
-    def is_force_generated(self, stem: str) -> bool:
-        return stem in self._force
+    def is_force_generated(self, stem: str, voice_type: str = "", plugin: str = "") -> bool:
+        return self.get_force_entry(stem, voice_type=voice_type, plugin=plugin) is not None
 
-    def get_skip_entry(self, stem: str) -> SelectionEntry | None:
-        return self._skipped.get(stem)
+    def get_skip_entry(self, stem: str, voice_type: str = "", plugin: str = "") -> SelectionEntry | None:
+        if "/" in stem and not (voice_type or plugin):
+            p, vt, bare = split_voice_key(stem)
+            entry = self._skipped.get(make_voice_key(p, vt, bare))
+            return entry if entry is not None else self._skipped.get(bare)
+        if plugin or voice_type:
+            entry = self._skipped.get(make_voice_key(plugin, voice_type, stem))
+            if entry is not None:
+                return entry
+        return self._skipped.get(stem) or self._skipped.get(stem.lower())
 
-    def get_force_entry(self, stem: str) -> SelectionEntry | None:
-        return self._force.get(stem)
+    def get_force_entry(self, stem: str, voice_type: str = "", plugin: str = "") -> SelectionEntry | None:
+        if "/" in stem and not (voice_type or plugin):
+            p, vt, bare = split_voice_key(stem)
+            entry = self._force.get(make_voice_key(p, vt, bare))
+            return entry if entry is not None else self._force.get(bare)
+        if plugin or voice_type:
+            entry = self._force.get(make_voice_key(plugin, voice_type, stem))
+            if entry is not None:
+                return entry
+        return self._force.get(stem) or self._force.get(stem.lower())
