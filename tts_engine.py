@@ -1,16 +1,20 @@
 """
 TTS Engine abstraction layer.
-Supports IndexTTS2, Qwen3-TTS, Fish Speech S2 and VoxCPM2 via subprocess workers,
-plus a dependency-free MockEngine used by the test harness.
+Supports VoxCPM2, IndexTTS2, Fun-CosyVoice3-0.5B, Qwen3-TTS, and Fish Speech S2
+via isolated subprocess workers, plus a dependency-free MockEngine used by the
+test harness.
 """
+from __future__ import annotations
+
 import array
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import hashlib
 import json
+import logging
 import math
 import os
 import subprocess
 import sys
-import logging
 import threading
 import time
 import wave
@@ -21,20 +25,56 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
-# Single source of truth for the default engine. Previously create_engine()
-# defaulted to "indextts2" while mo2_pipeline/web_ui defaulted to "voxcpm",
-# so the UI could show one engine while another actually ran.
 DEFAULT_ENGINE = "voxcpm"
 
-#: Performance switches, off by default so behaviour is unchanged until a
-#: benchmark says otherwise. Only keys an engine understands reach it.
-#: Measure with scripts/bench_engine.py and check the quality cost with
-#: scripts/eval_audio.py before turning any of these on for users.
 DEFAULT_PERF = {
-    "fp16": False,        # half precision; the project has always run fp32
-    "cuda_kernel": False, # BigVGAN custom kernel — needs ninja + MSVC to build
+    "fp16": False,
+    "cuda_kernel": False,
     "deepspeed": False,
 }
+
+
+def resolve_hf_snapshot(engine_cache: Path, repo_dir_name: str) -> tuple[Path | None, Path]:
+    """Locate a complete HuggingFace snapshot across engine-local and global caches.
+
+    Checks ``engine_cache``, ``$HF_HOME``, and ``~/.cache/huggingface`` in order,
+    requiring at least one ``.safetensors`` or ``.bin`` weight file inside the
+    snapshot directory so interrupted partial downloads (e.g. only ``audiovae.pth``
+    without ``model.safetensors``) never shadow a complete cache elsewhere.
+
+    Returns ``(snapshot_dir_or_None, winning_hf_home)``.
+    """
+    candidates: list[Path] = [Path(engine_cache)]
+    hf_env = os.environ.get("HF_HOME")
+    if hf_env:
+        candidates.append(Path(hf_env))
+    candidates.append(Path.home() / ".cache" / "huggingface")
+
+    for cache_root in candidates:
+        for hub in (cache_root / "hub", cache_root):
+            snapshots_root = hub / repo_dir_name / "snapshots"
+            if not snapshots_root.is_dir():
+                continue
+            try:
+                revs = sorted(
+                    (p for p in snapshots_root.iterdir() if p.is_dir()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
+                continue
+            for rev in revs:
+                try:
+                    has_weights = any(
+                        f.is_file() and f.suffix.lower() in (".safetensors", ".bin")
+                        for f in rev.iterdir()
+                    )
+                except OSError:
+                    has_weights = False
+                if has_weights:
+                    return rev, cache_root
+
+    return None, Path(engine_cache)
 
 
 def resolve_perf(perf: dict | None = None) -> dict:
@@ -48,14 +88,8 @@ def resolve_perf(perf: dict | None = None) -> dict:
 class TTSEngine(ABC):
     """Base class for TTS engines."""
 
-    @abstractmethod
-    def initialize(self) -> None:
-        """Load model weights and prepare for inference."""
-        pass
-
-    #: Set once per class the first time an unsupported argument is ignored,
-    #: so a 10k-file run logs the limitation once rather than 10k times.
-    _unsupported_warned: set = None
+    _unsupported_warned: set | None = None
+    last_error: str = ""
 
     def _warn_unsupported(self, feature: str, detail: str = "") -> None:
         if self.__class__._unsupported_warned is None:
@@ -63,9 +97,16 @@ class TTSEngine(ABC):
         if feature in self.__class__._unsupported_warned:
             return
         self.__class__._unsupported_warned.add(feature)
-        logger.warning("%s does not support %s; ignoring it.%s",
-                       self.__class__.__name__, feature,
-                       f" {detail}" if detail else "")
+        logger.warning(
+            "%s does not support %s; ignoring it.%s",
+            self.__class__.__name__,
+            feature,
+            f" {detail}" if detail else "",
+        )
+
+    @abstractmethod
+    def initialize(self) -> None:
+        """Load model weights and prepare for inference."""
 
     @abstractmethod
     def generate(
@@ -74,116 +115,343 @@ class TTSEngine(ABC):
         text: str,
         output_path: str,
         speed: float = 1.0,
-        ref_text: str = None,
-        emotion_audio: str = None,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
         emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
     ) -> bool:
-        """
-        Generate speech audio.
-
-        Args:
-            reference_audio: Path to reference audio for voice cloning. This is
-                      the *timbre* prompt — either the line's own original
-                      audio, or an aggregated speaker reference from
-                      voice_bank.build_voice_bank().
-            text: Chinese text to synthesize.
-            output_path: Where to write the output WAV.
-            speed: Speech rate multiplier (1.0 = natural).
-            ref_text: Transcript of reference audio for voice cloning quality.
-                      Used by Qwen3-TTS, Fish Speech and VoxCPM2; ignored by
-                      IndexTTS2.
-            emotion_audio: Optional separate *emotion* prompt. IndexTTS2 keeps
-                      timbre and emotion apart, so passing the line's own
-                      original audio here while reference_audio holds a voice
-                      bank preserves each line's delivery on top of a steady
-                      voice. Other engines ignore it — they have only one
-                      prompt slot, and it is already spoken for.
-            emotion_alpha: How strongly emotion_audio applies, 0.0-1.0.
-
-        Returns:
-            True on success, False on failure.
-        """
-        pass
+        """Synthesize speech audio into `output_path`."""
 
     @abstractmethod
     def is_initialized(self) -> bool:
         pass
 
+    def design_voice(
+        self,
+        text: str,
+        instruct: str,
+        output_path: str,
+        *,
+        seed: int | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        temperature: float | None = None,
+    ) -> bool:
+        """Synthesize a brand-new voice from a natural-language persona description (`instruct`)
+        without requiring any reference audio file."""
+        self.last_error = f"{self.__class__.__name__} does not support zero-reference voice design."
+        self._warn_unsupported("zero-reference voice design", "Use qwen_design or voxcpm instead.")
+        return False
 
-class IndexTTS2Engine(TTSEngine):
-    """IndexTTS2 voice cloning TTS engine."""
+    def shutdown(self) -> None:
+        """Optional cleanup hook for subprocess-backed engines."""
+        pass
+
+
+class _SubprocessJSONEngine(TTSEngine):
+    """Shared thread-safe JSON-over-stdio worker manager."""
+
+    worker_tag: str = "Worker"
+    ready_timeout: int = 600
+    generate_timeout: int = 180
+
+    def __init__(self, python_exe: Path, worker_script: Path, cwd: Path,
+                 extra_args: list[str] | None = None, env_overrides: dict[str, str] | None = None):
+        self._python_exe = Path(python_exe)
+        self._worker_script = Path(worker_script)
+        self._cwd = Path(cwd)
+        self._extra_args = list(extra_args or [])
+        self._env_overrides = dict(env_overrides or {})
+        self._process: subprocess.Popen | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._io_lock = threading.Lock()
+
+    def is_initialized(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def _start_worker(self, setup_hint: str) -> None:
+        if self.is_initialized():
+            return
+        if not self._python_exe.exists():
+            raise FileNotFoundError(
+                f"{self.worker_tag} venv not found: {self._python_exe}\n{setup_hint}"
+            )
+        if not self._worker_script.exists():
+            raise FileNotFoundError(f"Worker script not found: {self._worker_script}")
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env.update(self._env_overrides)
+
+        cmd = [str(self._python_exe), str(self._worker_script), *self._extra_args]
+        logger.info("Starting %s (%s)...", self.worker_tag, " ".join(cmd))
+
+        self._process = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(self._cwd),
+            env=env,
+        )
+        self._stderr_thread = threading.Thread(target=self._forward_stderr, daemon=True)
+        self._stderr_thread.start()
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self._process.stdout.readline)
+                try:
+                    raw = future.result(timeout=self.ready_timeout)
+                except FuturesTimeoutError as exc:
+                    raise RuntimeError(
+                        f"{self.worker_tag} did not become ready within {self.ready_timeout}s."
+                    ) from exc
+            if not raw:
+                raise RuntimeError(f"{self.worker_tag} exited before sending ready signal.")
+            response = json.loads(raw.decode("utf-8", errors="replace").strip())
+            if response.get("status") != "ready":
+                raise RuntimeError(f"Unexpected {self.worker_tag} response: {response}")
+        except Exception as exc:
+            self.shutdown()
+            raise RuntimeError(f"Failed to start {self.worker_tag}: {exc}") from exc
+
+        logger.info("%s ready.", self.worker_tag)
+
+    def _send_request(self, request: dict) -> bool:
+        if not self.is_initialized():
+            raise RuntimeError(f"{self.worker_tag} not running. Call initialize() first.")
+        with self._io_lock:
+            try:
+                assert self._process is not None and self._process.stdin and self._process.stdout
+                self._process.stdin.write(
+                    json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"
+                )
+                self._process.stdin.flush()
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(self._process.stdout.readline)
+                    try:
+                        raw = future.result(timeout=self.generate_timeout)
+                    except FuturesTimeoutError:
+                        self.last_error = f"{self.worker_tag} timed out after {self.generate_timeout}s"
+                        logger.error(
+                            "%s timed out after %ds during generation; restarting worker.",
+                            self.worker_tag,
+                            self.generate_timeout,
+                        )
+                        self.shutdown()
+                        return False
+
+                if not raw:
+                    self.last_error = f"{self.worker_tag} exited unexpectedly"
+                    logger.error("%s died unexpectedly.", self.worker_tag)
+                    return False
+
+                response = json.loads(raw.decode("utf-8", errors="replace").strip())
+                if response.get("status") == "ok":
+                    self.last_error = ""
+                    return True
+
+                self.last_error = str(response.get("message", "unknown error"))
+                logger.error(
+                    "%s generation failed: %s",
+                    self.worker_tag,
+                    self.last_error,
+                )
+                return False
+            except Exception as exc:
+                self.last_error = str(exc)
+                logger.error("Communication with %s failed: %s", self.worker_tag, exc)
+                return False
+
+    def shutdown(self) -> None:
+        if self._process and self._process.poll() is None:
+            try:
+                if self._process.stdin:
+                    self._process.stdin.write(b'{"cmd": "shutdown"}\n')
+                    self._process.stdin.flush()
+                self._process.wait(timeout=10)
+            except Exception:
+                self._process.terminate()
+            logger.info("%s stopped.", self.worker_tag)
+        self._process = None
+
+    def __del__(self) -> None:
+        try:
+            self.shutdown()
+        except Exception:
+            pass
+
+    def _forward_stderr(self) -> None:
+        try:
+            assert self._process is not None and self._process.stderr
+            for line in self._process.stderr:
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    logger.info("[%s] %s", self.worker_tag, text)
+        except Exception:
+            pass
+
+
+class IndexTTS2Engine(_SubprocessJSONEngine):
+    """IndexTTS2 voice cloning engine via isolated subprocess worker.
+
+    Runs `index-tts/worker.py` in `index-tts/.venv/`, eliminating thread-unsafe
+    `os.chdir()` in the host process and allowing the Web UI root venv to drive
+    IndexTTS2 directly. Falls back to in-process import only if invoked inside
+    an already-active `index-tts` environment without `.venv/Scripts/python.exe`.
+    """
+
+    worker_tag = "IndexTTS2Worker"
 
     def __init__(
         self,
-        indextts_dir: Path = None,
+        indextts_dir: Path | None = None,
         use_fp16: bool = False,
         use_cuda_kernel: bool = False,
         use_deepspeed: bool = False,
+        **kwargs,
     ):
-        self._indextts_dir = indextts_dir or (PROJECT_ROOT / "index-tts")
+        self._indextts_dir = Path(indextts_dir or (PROJECT_ROOT / "index-tts"))
         self._checkpoints = self._indextts_dir / "checkpoints"
-        self._config = self._checkpoints / "config.yaml"
         self._use_fp16 = use_fp16
         self._use_cuda_kernel = use_cuda_kernel
         self._use_deepspeed = use_deepspeed
-        self._model = None
+        self._inproc_model = None
 
-    def initialize(self) -> None:
-        if self._model is not None:
-            return
+        extra_args: list[str] = []
+        if use_fp16:
+            extra_args.append("--fp16")
+        if use_cuda_kernel:
+            extra_args.append("--cuda-kernel")
+        if use_deepspeed:
+            extra_args.append("--deepspeed")
 
-        logger.info("Loading IndexTTS2 model (this may take a moment)...")
+        hf_cache = self._checkpoints / "hf_cache"
+        aux_repos = (
+            "models--facebook--w2v-bert-2.0",
+            "models--amphion--MaskGCT",
+            "models--funasr--campplus",
+            "models--nvidia--bigvgan_v2_22khz_80band_256x",
+        )
+        # Prefer local checkpoints/hf_cache if complete; otherwise fall back to ~/.cache/huggingface/hub
+        local_complete = all(
+            resolve_hf_snapshot(hf_cache, repo)[0] is not None for repo in aux_repos
+        )
+        home_hf = Path.home() / ".cache" / "huggingface"
+        home_complete = (not local_complete) and all(
+            resolve_hf_snapshot(home_hf, repo)[0] is not None for repo in aux_repos
+        )
+        effective_hf_hub_cache = (
+            (home_hf / "hub") if home_complete else hf_cache
+        )
+        overrides = {"HF_HUB_CACHE": str(effective_hf_hub_cache)}
+        if local_complete or home_complete:
+            overrides["HF_HUB_OFFLINE"] = "1"
+            overrides["TRANSFORMERS_OFFLINE"] = "1"
 
-        if not self._indextts_dir.exists():
-            raise FileNotFoundError(f"IndexTTS directory not found: {self._indextts_dir}")
-
-        # Pin HF cache to index-tts/checkpoints/hf_cache so this engine stays
-        # isolated from the other engines' caches. infer_v2.py reads
-        # HF_HUB_CACHE; setdefault preserves any pre-existing override.
-        os.environ.setdefault(
-            "HF_HUB_CACHE",
-            str(self._checkpoints / "hf_cache"),
+        super().__init__(
+            python_exe=self._indextts_dir / ".venv" / "Scripts" / "python.exe",
+            worker_script=self._indextts_dir / "worker.py",
+            cwd=self._indextts_dir,
+            extra_args=extra_args,
+            env_overrides=overrides,
         )
 
-        # Add IndexTTS to Python path
+    def initialize(self) -> None:
+        if self.is_initialized():
+            return
+        if self._python_exe.exists() and self._worker_script.exists():
+            self._checkpoints.mkdir(parents=True, exist_ok=True)
+            (self._checkpoints / "hf_cache").mkdir(parents=True, exist_ok=True)
+            self._start_worker(
+                "Run install_dependencies.bat and select [1] IndexTTS2 to set up."
+            )
+            return
+
+        # Fallback if running directly from an external Python env with indextts installed
+        if not self._indextts_dir.exists():
+            raise FileNotFoundError(f"IndexTTS directory not found: {self._indextts_dir}")
+        os.environ.setdefault("HF_HUB_CACHE", str(self._checkpoints / "hf_cache"))
         if str(self._indextts_dir) not in sys.path:
             sys.path.insert(0, str(self._indextts_dir))
-
-        # CWD switch required by IndexTTS2 for relative path resolution
         original_cwd = os.getcwd()
         os.chdir(self._indextts_dir)
         try:
             from indextts.infer_v2 import IndexTTS2
-            self._model = IndexTTS2(
-                cfg_path=str(self._config),
+            self._inproc_model = IndexTTS2(
+                cfg_path=str(self._checkpoints / "config.yaml"),
                 model_dir=str(self._checkpoints),
                 use_fp16=self._use_fp16,
                 use_cuda_kernel=self._use_cuda_kernel,
                 use_deepspeed=self._use_deepspeed,
             )
-        except ImportError as e:
-            self._log_import_error(e)
-            raise
         finally:
             os.chdir(original_cwd)
 
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
-                 emotion_audio=None, emotion_alpha=1.0) -> bool:
-        if not self._model:
-            raise RuntimeError("Model not initialized. Call initialize() first.")
+    def is_initialized(self) -> bool:
+        return super().is_initialized() or (self._inproc_model is not None)
 
+    def generate(
+        self,
+        reference_audio: str,
+        text: str,
+        output_path: str,
+        speed: float = 1.0,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
+        emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
+    ) -> bool:
+        if super().is_initialized():
+            req: dict = {
+                "cmd": "generate",
+                "ref_audio": os.path.abspath(str(reference_audio)),
+                "text": text,
+                "output": os.path.abspath(str(output_path)),
+                "speed": speed,
+                "emotion_alpha": emotion_alpha,
+            }
+            if emo_vector is not None:
+                req["emo_vector"] = list(emo_vector)
+            elif control:
+                req["emo_text"] = control
+            elif emotion_audio:
+                req["emotion_audio"] = os.path.abspath(str(emotion_audio))
+            return self._send_request(req)
+
+        if not self._inproc_model:
+            raise RuntimeError("Model not initialized. Call initialize() first.")
         original_cwd = os.getcwd()
         os.chdir(self._indextts_dir)
         try:
-            # IndexTTS2 conditions on timbre and emotion separately. With no
-            # emotion prompt it falls back to using the speaker prompt for
-            # both, which is the historical behaviour.
-            kwargs = {}
-            if emotion_audio:
+            kwargs: dict = {}
+            if emo_vector is not None:
+                kwargs["emo_vector"] = list(emo_vector)
+                kwargs["emo_alpha"] = emotion_alpha
+            elif control:
+                kwargs["use_emo_text"] = True
+                kwargs["emo_text"] = control
+                kwargs["emo_alpha"] = emotion_alpha
+            elif emotion_audio:
                 kwargs["emo_audio_prompt"] = os.path.abspath(str(emotion_audio))
                 kwargs["emo_alpha"] = emotion_alpha
-
-            self._model.infer(
+            self._inproc_model.infer(
                 spk_audio_prompt=os.path.abspath(str(reference_audio)),
                 text=text,
                 output_path=os.path.abspath(str(output_path)),
@@ -193,128 +461,227 @@ class IndexTTS2Engine(TTSEngine):
                 **kwargs,
             )
             return True
-        except Exception as e:
-            logger.error(f"TTS generation failed: {e}")
+        except Exception as exc:
+            logger.error("IndexTTS2 generation failed: %s", exc)
             return False
         finally:
             os.chdir(original_cwd)
 
-    def is_initialized(self) -> bool:
-        return self._model is not None
 
-    def _log_import_error(self, e):
-        error_msg = str(e).lower()
-        if '_kaldifst' in error_msg or 'dll load failed' in error_msg:
-            logger.error("=" * 60)
-            logger.error("DLL load failure detected!")
-            logger.error("=" * 60)
-            logger.error("")
-            logger.error("Most common fix: Install Visual C++ Redistributable")
-            logger.error("Download: https://aka.ms/vs/17/release/vc_redist.x64.exe")
-            logger.error("Install, restart your PC, then try again.")
-            logger.error("")
-            logger.error("Other possible causes:")
-            logger.error("- Python version mismatch (need 3.10 or 3.11, not 3.12+)")
-            logger.error("- Corrupted dependencies (try: pip install -r index-tts/requirements.txt)")
-            logger.error("")
-            logger.error(f"Full error: {e}")
-            logger.error("=" * 60)
-        else:
-            logger.error(f"Cannot import IndexTTS module: {e}")
+class VoxCPMEngine(_SubprocessJSONEngine):
+    """VoxCPM2 voice cloning engine via subprocess worker."""
+
+    worker_tag = "VoxCPMWorker"
+
+    def __init__(self, voxcpm_dir: Path | None = None, **kwargs):
+        self._voxcpm_dir = Path(voxcpm_dir or (PROJECT_ROOT / "voxcpm"))
+        hf_cache = self._voxcpm_dir / "hf_cache"
+        snap_dir, winning_hf_home = resolve_hf_snapshot(hf_cache, "models--openbmb--VoxCPM2")
+        overrides = {"HF_HOME": str(winning_hf_home)}
+        if snap_dir is not None:
+            overrides["VOXCPM_LOCAL_MODEL_DIR"] = str(snap_dir)
+            overrides["HF_HUB_OFFLINE"] = "1"
+            overrides["TRANSFORMERS_OFFLINE"] = "1"
+        super().__init__(
+            python_exe=self._voxcpm_dir / ".venv" / "Scripts" / "python.exe",
+            worker_script=self._voxcpm_dir / "worker.py",
+            cwd=self._voxcpm_dir,
+            env_overrides=overrides,
+        )
+
+    def initialize(self) -> None:
+        (self._voxcpm_dir / "hf_cache").mkdir(parents=True, exist_ok=True)
+        self._start_worker("Run install_dependencies.bat and select VoxCPM2 to set up.")
+
+    def generate(
+        self,
+        reference_audio: str,
+        text: str,
+        output_path: str,
+        speed: float = 1.0,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
+        emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
+    ) -> bool:
+        if speed != 1.0:
+            self._warn_unsupported("explicit speed multiplier", f"(speed={speed:.2f}; use control prompt instead)")
+        if emotion_audio and not control:
+            self._warn_unsupported(
+                "a separate emotion audio prompt",
+                "Use `control` natural-language style prompt on VoxCPM2.",
+            )
+
+        request: dict = {
+            "cmd": "generate",
+            "ref_audio": os.path.abspath(str(reference_audio)),
+            "text": text,
+            "output": os.path.abspath(str(output_path)),
+            "denoise": bool(denoise),
+            "use_cn_anchor": bool(use_cn_anchor),
+        }
+        if ref_text:
+            request["ref_text"] = ref_text
+        if control:
+            request["control"] = control
+        if cloning_mode and cloning_mode != "controllable":
+            request["cloning_mode"] = cloning_mode
+        if cfg_value is not None:
+            request["cfg_value"] = float(cfg_value)
+        if inference_timesteps is not None:
+            request["inference_timesteps"] = int(inference_timesteps)
+        return self._send_request(request)
+
+    def design_voice(
+        self,
+        text: str,
+        instruct: str,
+        output_path: str,
+        *,
+        seed: int | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        temperature: float | None = None,
+    ) -> bool:
+        request: dict = {
+            "cmd": "design",
+            "text": text,
+            "instruct": instruct,
+            "output": os.path.abspath(str(output_path)),
+        }
+        if seed is not None:
+            request["seed"] = int(seed)
+        if cfg_value is not None:
+            request["cfg_value"] = float(cfg_value)
+        if inference_timesteps is not None:
+            request["inference_timesteps"] = int(inference_timesteps)
+        return self._send_request(request)
 
 
-class QwenTTSEngine(TTSEngine):
-    """Qwen3-TTS voice cloning engine via subprocess worker.
+class CosyVoice3Engine(_SubprocessJSONEngine):
+    """Fun-CosyVoice3-0.5B (`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`) worker engine."""
 
-    Runs qwen-tts/worker.py in a separate venv (qwen-tts/.venv/) to avoid
-    dependency conflicts. The worker loads the model once and stays alive,
-    communicating via stdin/stdout JSON protocol.
-    """
+    worker_tag = "CosyVoice3Worker"
+
+    def __init__(self, cosy_dir: Path | None = None,
+                 model_name: str = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512", **kwargs):
+        self._cosy_dir = Path(cosy_dir or (PROJECT_ROOT / "cosyvoice"))
+        hf_cache = self._cosy_dir / "hf_cache"
+        snap_dir, winning_hf_home = resolve_hf_snapshot(
+            hf_cache, "models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512"
+        )
+        local_ckpt = self._cosy_dir / "checkpoints" / "Fun-CosyVoice3-0.5B"
+        has_local_ckpt = (local_ckpt / "cosyvoice3.yaml").exists() or (local_ckpt / "llm.pt").exists()
+        effective_model = str(local_ckpt) if has_local_ckpt else (str(snap_dir) if snap_dir is not None else model_name)
+        overrides = {"HF_HOME": str(winning_hf_home)}
+        if has_local_ckpt or snap_dir is not None:
+            overrides["HF_HUB_OFFLINE"] = "1"
+            overrides["TRANSFORMERS_OFFLINE"] = "1"
+        super().__init__(
+            python_exe=self._cosy_dir / ".venv" / "Scripts" / "python.exe",
+            worker_script=self._cosy_dir / "worker.py",
+            cwd=self._cosy_dir,
+            extra_args=["--model", effective_model],
+            env_overrides=overrides,
+        )
+
+    def initialize(self) -> None:
+        (self._cosy_dir / "hf_cache").mkdir(parents=True, exist_ok=True)
+        self._start_worker("Run install_dependencies.bat and select CosyVoice3 to set up.")
+
+    def generate(
+        self,
+        reference_audio: str,
+        text: str,
+        output_path: str,
+        speed: float = 1.0,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
+        emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
+    ) -> bool:
+        req: dict = {
+            "cmd": "generate",
+            "ref_audio": os.path.abspath(str(reference_audio)),
+            "text": text,
+            "output": os.path.abspath(str(output_path)),
+            "speed": float(speed),
+        }
+        if ref_text:
+            req["ref_text"] = ref_text
+        if control:
+            req["control"] = control
+        if cloning_mode and cloning_mode != "controllable":
+            req["cloning_mode"] = cloning_mode
+        return self._send_request(req)
+
+
+class QwenTTSEngine(_SubprocessJSONEngine):
+    """Qwen3-TTS voice cloning engine via subprocess worker."""
+
+    worker_tag = "QwenWorker"
 
     def __init__(self, model_name: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base", **kwargs):
         self._model_name = model_name
         self._qwen_dir = PROJECT_ROOT / "qwen-tts"
-        self._python_exe = self._qwen_dir / ".venv" / "Scripts" / "python.exe"
-        self._worker_script = self._qwen_dir / "worker.py"
-        self._process = None
-        self._stderr_thread = None
+        hf_cache = self._qwen_dir / "hf_cache"
+        snap_dir, winning_hf_home = resolve_hf_snapshot(
+            hf_cache, "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base"
+        )
+        effective_model = str(snap_dir) if snap_dir is not None else model_name
+        overrides = {"HF_HOME": str(winning_hf_home)}
+        if snap_dir is not None:
+            overrides["HF_HUB_OFFLINE"] = "1"
+            overrides["TRANSFORMERS_OFFLINE"] = "1"
+        super().__init__(
+            python_exe=self._qwen_dir / ".venv" / "Scripts" / "python.exe",
+            worker_script=self._qwen_dir / "worker.py",
+            cwd=self._qwen_dir,
+            extra_args=[effective_model],
+            env_overrides=overrides,
+        )
 
     def initialize(self) -> None:
-        if self._process is not None and self._process.poll() is None:
-            return
+        (self._qwen_dir / "hf_cache").mkdir(parents=True, exist_ok=True)
+        self._start_worker("Run install_dependencies.bat and select Qwen3-TTS to set up.")
 
-        if not self._python_exe.exists():
-            raise FileNotFoundError(
-                f"Qwen TTS venv not found: {self._python_exe}\n"
-                f"Run qwen-tts/setup_env.bat to create the environment."
-            )
-
-        if not self._worker_script.exists():
-            raise FileNotFoundError(f"Worker script not found: {self._worker_script}")
-
-        logger.info(f"Starting Qwen TTS worker (model: {self._model_name})...")
-
-        # Pin HF cache to qwen-tts/hf_cache so this engine stays isolated from
-        # the other engines' caches (previously HF_HOME was set globally by
-        # run_web_ui.bat; now we scope it per-subprocess).
-        qwen_hf_cache = self._qwen_dir / "hf_cache"
-        qwen_hf_cache.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["HF_HOME"] = str(qwen_hf_cache)
-
-        self._process = subprocess.Popen(
-            [str(self._python_exe), str(self._worker_script), self._model_name],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(self._qwen_dir),
-            env=env,
-        )
-
-        # Forward worker stderr to our logger in a background thread
-        self._stderr_thread = threading.Thread(
-            target=self._forward_stderr, daemon=True
-        )
-        self._stderr_thread.start()
-
-        # Wait for ready signal with timeout (model download/loading can take minutes)
-        logger.info("Waiting for Qwen TTS model to load (this may take several minutes on first run)...")
-        ready_timeout = 600  # 10 minutes for first-time model download
-        try:
-            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(self._process.stdout.readline)
-                try:
-                    raw = future.result(timeout=ready_timeout)
-                except FuturesTimeoutError:
-                    raise RuntimeError(
-                        f"Qwen TTS worker did not become ready within {ready_timeout}s. "
-                        f"Check qwen-tts/.venv/ setup and network connectivity."
-                    )
-            if not raw:
-                raise RuntimeError("Worker process exited before sending ready signal.")
-            response = json.loads(raw.decode("utf-8").strip())
-            if response.get("status") != "ready":
-                raise RuntimeError(f"Unexpected worker response: {response}")
-        except Exception as e:
-            self.shutdown()
-            raise RuntimeError(f"Failed to start Qwen TTS worker: {e}") from e
-
-        logger.info("Qwen TTS worker ready.")
-
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
-                 emotion_audio=None, emotion_alpha=1.0) -> bool:
-        if not self.is_initialized():
-            raise RuntimeError("Worker not running. Call initialize() first.")
-
+    def generate(
+        self,
+        reference_audio: str,
+        text: str,
+        output_path: str,
+        speed: float = 1.0,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
+        emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
+    ) -> bool:
         if speed != 1.0:
             self._warn_unsupported("speed control", f"(speed={speed:.2f})")
         if emotion_audio:
-            self._warn_unsupported(
-                "a separate emotion prompt",
-                "It has one prompt slot, already used for timbre.")
-
-        request = {
+            self._warn_unsupported("a separate emotion prompt", "Single prompt slot already used.")
+        request: dict = {
             "cmd": "generate",
             "ref_audio": os.path.abspath(str(reference_audio)),
             "text": text,
@@ -323,144 +690,122 @@ class QwenTTSEngine(TTSEngine):
         }
         if ref_text:
             request["ref_text"] = ref_text
-
-        try:
-            self._process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
-            self._process.stdin.flush()
-
-            raw = self._process.stdout.readline()
-            if not raw:
-                logger.error("Worker process died unexpectedly.")
-                return False
-
-            response = json.loads(raw.decode("utf-8").strip())
-            if response.get("status") == "ok":
-                return True
-
-            logger.error("Qwen TTS generation failed: %s", response.get("message", "unknown"))
-            return False
-
-        except Exception as e:
-            logger.error("Communication with Qwen TTS worker failed: %s", e)
-            return False
-
-    def is_initialized(self) -> bool:
-        return self._process is not None and self._process.poll() is None
-
-    def shutdown(self):
-        """Cleanly shut down the worker subprocess."""
-        if self._process and self._process.poll() is None:
-            try:
-                self._process.stdin.write(json.dumps({"cmd": "shutdown"}).encode("utf-8") + b"\n")
-                self._process.stdin.flush()
-                self._process.wait(timeout=10)
-            except Exception:
-                self._process.terminate()
-            logger.info("Qwen TTS worker stopped.")
-        self._process = None
-
-    def __del__(self):
-        self.shutdown()
-
-    def _forward_stderr(self):
-        """Read worker stderr and forward to our logger."""
-        try:
-            for line in self._process.stderr:
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    logger.info("[QwenWorker] %s", text)
-        except Exception:
-            pass
+        return self._send_request(request)
 
 
-class FishSpeechEngine(TTSEngine):
-    """Fish Speech S2 voice cloning engine via subprocess worker.
+class QwenVoiceDesignEngine(_SubprocessJSONEngine):
+    """Qwen3-TTS-12Hz-1.7B-VoiceDesign engine for designing character voices from scratch."""
 
-    Runs fish-speech/worker.py in a separate venv (fish-speech/.venv/) to avoid
-    dependency conflicts. The worker loads the model once and stays alive,
-    communicating via stdin/stdout JSON protocol.
-    """
+    worker_tag = "QwenVoiceDesignWorker"
 
-    def __init__(self, fish_dir: Path = None, **kwargs):
-        self._fish_dir = fish_dir or (PROJECT_ROOT / "fish-speech")
-        self._python_exe = self._fish_dir / ".venv" / "Scripts" / "python.exe"
-        self._worker_script = self._fish_dir / "worker.py"
-        self._process = None
-        self._stderr_thread = None
+    def __init__(self, model_name: str = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", **kwargs):
+        self._model_name = model_name
+        self._qwen_dir = PROJECT_ROOT / "qwen-tts"
+        hf_cache = self._qwen_dir / "hf_cache"
+        snap_dir, winning_hf_home = resolve_hf_snapshot(
+            hf_cache, "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+        )
+        effective_model = str(snap_dir) if snap_dir is not None else model_name
+        overrides = {"HF_HOME": str(winning_hf_home)}
+        if snap_dir is not None:
+            overrides["HF_HUB_OFFLINE"] = "1"
+            overrides["TRANSFORMERS_OFFLINE"] = "1"
+        super().__init__(
+            python_exe=self._qwen_dir / ".venv" / "Scripts" / "python.exe",
+            worker_script=self._qwen_dir / "worker.py",
+            cwd=self._qwen_dir,
+            extra_args=[effective_model],
+            env_overrides=overrides,
+        )
 
     def initialize(self) -> None:
-        if self._process is not None and self._process.poll() is None:
-            return
-
-        if not self._python_exe.exists():
-            raise FileNotFoundError(
-                f"Fish Speech venv not found: {self._python_exe}\n"
-                f"Run install_dependencies.bat and select Fish Speech S2 to set up."
-            )
-
-        if not self._worker_script.exists():
-            raise FileNotFoundError(f"Worker script not found: {self._worker_script}")
-
-        logger.info("Starting Fish Speech S2 worker...")
-
-        # Fish Speech uses checkpoints/s2-pro/ as a local_dir (not the HF cache
-        # layout), so we don't set HF_HOME. Pass env explicitly for symmetry
-        # with the other engines and so we can extend later.
-        env = os.environ.copy()
-
-        self._process = subprocess.Popen(
-            [str(self._python_exe), str(self._worker_script)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(self._fish_dir),
-            env=env,
+        (self._qwen_dir / "hf_cache").mkdir(parents=True, exist_ok=True)
+        self._start_worker(
+            "Run: uv run python download_models.py --engine qwen_design"
         )
 
-        # Forward worker stderr to our logger in a background thread
-        self._stderr_thread = threading.Thread(
-            target=self._forward_stderr, daemon=True
+    def design_voice(
+        self,
+        text: str,
+        instruct: str,
+        output_path: str,
+        *,
+        seed: int | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        temperature: float | None = None,
+    ) -> bool:
+        request: dict = {
+            "cmd": "design",
+            "text": text,
+            "instruct": instruct,
+            "output": os.path.abspath(str(output_path)),
+            "language": "Chinese",
+        }
+        if seed is not None:
+            request["seed"] = int(seed)
+        if temperature is not None:
+            request["temperature"] = float(temperature)
+        return self._send_request(request)
+
+    def generate(
+        self,
+        reference_audio: str,
+        text: str,
+        output_path: str,
+        speed: float = 1.0,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
+        emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
+    ) -> bool:
+        return self.design_voice(text=text, instruct=control or "", output_path=output_path)
+
+
+class FishSpeechEngine(_SubprocessJSONEngine):
+    """Legacy Fish Speech S2 engine (retained for compatibility/benchmarking)."""
+
+    worker_tag = "FishWorker"
+
+    def __init__(self, fish_dir: Path | None = None, **kwargs):
+        self._fish_dir = Path(fish_dir or (PROJECT_ROOT / "fish-speech"))
+        super().__init__(
+            python_exe=self._fish_dir / ".venv" / "Scripts" / "python.exe",
+            worker_script=self._fish_dir / "worker.py",
+            cwd=self._fish_dir,
         )
-        self._stderr_thread.start()
 
-        # Wait for ready signal (model loading can take minutes)
-        logger.info("Waiting for Fish Speech S2 model to load (this may take several minutes on first run)...")
-        ready_timeout = 600  # 10 minutes for first-time model download
-        try:
-            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(self._process.stdout.readline)
-                try:
-                    raw = future.result(timeout=ready_timeout)
-                except FuturesTimeoutError:
-                    raise RuntimeError(
-                        f"Fish Speech S2 worker did not become ready within {ready_timeout}s. "
-                        f"Check fish-speech/.venv/ setup and model download."
-                    )
-            if not raw:
-                raise RuntimeError("Worker process exited before sending ready signal.")
-            response = json.loads(raw.decode("utf-8").strip())
-            if response.get("status") != "ready":
-                raise RuntimeError(f"Unexpected worker response: {response}")
-        except Exception as e:
-            self.shutdown()
-            raise RuntimeError(f"Failed to start Fish Speech S2 worker: {e}") from e
+    def initialize(self) -> None:
+        self._start_worker("Fish Speech S2 is archived; use VoxCPM2, IndexTTS2, or CosyVoice3.")
 
-        logger.info("Fish Speech S2 worker ready.")
-
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
-                 emotion_audio=None, emotion_alpha=1.0) -> bool:
-        if not self.is_initialized():
-            raise RuntimeError("Worker not running. Call initialize() first.")
-
+    def generate(
+        self,
+        reference_audio: str,
+        text: str,
+        output_path: str,
+        speed: float = 1.0,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
+        emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
+    ) -> bool:
         if speed != 1.0:
             self._warn_unsupported("speed control", f"(speed={speed:.2f})")
-        if emotion_audio:
-            self._warn_unsupported(
-                "a separate emotion prompt",
-                "It has one prompt slot, already used for timbre.")
-
-        request = {
+        request: dict = {
             "cmd": "generate",
             "ref_audio": os.path.abspath(str(reference_audio)),
             "text": text,
@@ -468,225 +813,13 @@ class FishSpeechEngine(TTSEngine):
         }
         if ref_text:
             request["ref_text"] = ref_text
-
-        try:
-            self._process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
-            self._process.stdin.flush()
-
-            raw = self._process.stdout.readline()
-            if not raw:
-                logger.error("Worker process died unexpectedly.")
-                return False
-
-            response = json.loads(raw.decode("utf-8").strip())
-            if response.get("status") == "ok":
-                return True
-
-            logger.error("Fish Speech S2 generation failed: %s", response.get("message", "unknown"))
-            return False
-
-        except Exception as e:
-            logger.error("Communication with Fish Speech S2 worker failed: %s", e)
-            return False
-
-    def is_initialized(self) -> bool:
-        return self._process is not None and self._process.poll() is None
-
-    def shutdown(self):
-        """Cleanly shut down the worker subprocess."""
-        if self._process and self._process.poll() is None:
-            try:
-                self._process.stdin.write(json.dumps({"cmd": "shutdown"}).encode("utf-8") + b"\n")
-                self._process.stdin.flush()
-                self._process.wait(timeout=10)
-            except Exception:
-                self._process.terminate()
-            logger.info("Fish Speech S2 worker stopped.")
-        self._process = None
-
-    def __del__(self):
-        self.shutdown()
-
-    def _forward_stderr(self):
-        """Read worker stderr and forward to our logger."""
-        try:
-            for line in self._process.stderr:
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    logger.info("[FishWorker] %s", text)
-        except Exception:
-            pass
-
-
-class VoxCPMEngine(TTSEngine):
-    """VoxCPM2 voice cloning engine via subprocess worker.
-
-    Runs voxcpm/worker.py in a separate venv (voxcpm/.venv/) to avoid
-    dependency conflicts. The worker loads the model once and stays alive,
-    communicating via stdin/stdout JSON protocol.
-    """
-
-    def __init__(self, voxcpm_dir: Path = None, **kwargs):
-        self._voxcpm_dir = voxcpm_dir or (PROJECT_ROOT / "voxcpm")
-        self._python_exe = self._voxcpm_dir / ".venv" / "Scripts" / "python.exe"
-        self._worker_script = self._voxcpm_dir / "worker.py"
-        self._process = None
-        self._stderr_thread = None
-
-    def initialize(self) -> None:
-        if self._process is not None and self._process.poll() is None:
-            return
-
-        if not self._python_exe.exists():
-            raise FileNotFoundError(
-                f"VoxCPM venv not found: {self._python_exe}\n"
-                f"Run voxcpm/setup_env.bat to create the environment."
-            )
-
-        if not self._worker_script.exists():
-            raise FileNotFoundError(f"Worker script not found: {self._worker_script}")
-
-        logger.info("Starting VoxCPM2 worker...")
-
-        # Pin HF cache to voxcpm/hf_cache so this engine stays isolated from
-        # the other engines' caches (previously HF_HOME was set globally by
-        # run_web_ui.bat; now we scope it per-subprocess).
-        voxcpm_hf_cache = self._voxcpm_dir / "hf_cache"
-        voxcpm_hf_cache.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["HF_HOME"] = str(voxcpm_hf_cache)
-
-        self._process = subprocess.Popen(
-            [str(self._python_exe), str(self._worker_script)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(self._voxcpm_dir),
-            env=env,
-        )
-
-        # Forward worker stderr to our logger in a background thread
-        self._stderr_thread = threading.Thread(
-            target=self._forward_stderr, daemon=True
-        )
-        self._stderr_thread.start()
-
-        # Wait for ready signal (model download/loading can take minutes)
-        logger.info("Waiting for VoxCPM2 model to load (this may take several minutes on first run)...")
-        ready_timeout = 600  # 10 minutes for first-time model download
-        try:
-            from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(self._process.stdout.readline)
-                try:
-                    raw = future.result(timeout=ready_timeout)
-                except FuturesTimeoutError:
-                    raise RuntimeError(
-                        f"VoxCPM2 worker did not become ready within {ready_timeout}s. "
-                        f"Check voxcpm/.venv/ setup and network connectivity."
-                    )
-            if not raw:
-                raise RuntimeError("Worker process exited before sending ready signal.")
-            response = json.loads(raw.decode("utf-8").strip())
-            if response.get("status") != "ready":
-                raise RuntimeError(f"Unexpected worker response: {response}")
-        except Exception as e:
-            self.shutdown()
-            raise RuntimeError(f"Failed to start VoxCPM2 worker: {e}") from e
-
-        logger.info("VoxCPM2 worker ready.")
-
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
-                 emotion_audio=None, emotion_alpha=1.0) -> bool:
-        if not self.is_initialized():
-            raise RuntimeError("Worker not running. Call initialize() first.")
-
-        if speed != 1.0:
-            self._warn_unsupported("speed control", f"(speed={speed:.2f})")
-        if emotion_audio:
-            self._warn_unsupported(
-                "a separate emotion prompt",
-                "It has one prompt slot, already used for timbre.")
-
-        request = {
-            "cmd": "generate",
-            "ref_audio": os.path.abspath(str(reference_audio)),
-            "text": text,
-            "output": os.path.abspath(str(output_path)),
-        }
-        if ref_text:
-            request["ref_text"] = ref_text
-
-        try:
-            self._process.stdin.write(json.dumps(request).encode("utf-8") + b"\n")
-            self._process.stdin.flush()
-
-            raw = self._process.stdout.readline()
-            if not raw:
-                logger.error("Worker process died unexpectedly.")
-                return False
-
-            response = json.loads(raw.decode("utf-8").strip())
-            if response.get("status") == "ok":
-                return True
-
-            logger.error("VoxCPM2 generation failed: %s", response.get("message", "unknown"))
-            return False
-
-        except Exception as e:
-            logger.error("Communication with VoxCPM2 worker failed: %s", e)
-            return False
-
-    def is_initialized(self) -> bool:
-        return self._process is not None and self._process.poll() is None
-
-    def shutdown(self):
-        """Cleanly shut down the worker subprocess."""
-        if self._process and self._process.poll() is None:
-            try:
-                self._process.stdin.write(json.dumps({"cmd": "shutdown"}).encode("utf-8") + b"\n")
-                self._process.stdin.flush()
-                self._process.wait(timeout=10)
-            except Exception:
-                self._process.terminate()
-            logger.info("VoxCPM2 worker stopped.")
-        self._process = None
-
-    def __del__(self):
-        self.shutdown()
-
-    def _forward_stderr(self):
-        """Read worker stderr and forward to our logger."""
-        try:
-            for line in self._process.stderr:
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    logger.info("[VoxCPMWorker] %s", text)
-        except Exception:
-            pass
+        return self._send_request(request)
 
 
 class MockEngine(TTSEngine):
-    """Dependency-free fake engine for tests and `tools/smoke.py`.
+    """Dependency-free fake engine for tests and `scripts/smoke.py`."""
 
-    Writes a valid mono 16-bit WAV instantly instead of running a model, so the
-    whole pipeline (generate -> LIP -> pack -> deploy) can be exercised in
-    milliseconds without a GPU.
-
-    Every generate() call is appended to a JSONL log. That log is the primary
-    assertion surface for the resume tests: after a completed run, a second run
-    must append *zero* new lines. Because it is written per-call it also
-    survives the simulated crashes used by the crash-recovery tests.
-
-    Environment overrides (so subprocess-based runs can be steered too):
-      CVP_MOCK_LOG        path to the JSONL call log
-      CVP_MOCK_CRASH_AT   raise RuntimeError on the Nth call (1-based)
-      CVP_MOCK_FAIL_RATE  fraction of calls that return False, chosen
-                          deterministically from the output filename so runs
-                          are reproducible
-    """
-
-    CHAR_SECONDS = 0.24  # matches generate_voice.calculate_dynamic_speed
+    CHAR_SECONDS = 0.24
     SAMPLE_RATE = 22050
 
     def __init__(self, log_path=None, crash_at=None, fail_rate=None, **kwargs):
@@ -710,8 +843,25 @@ class MockEngine(TTSEngine):
     def is_initialized(self) -> bool:
         return self._initialized
 
-    def generate(self, reference_audio, text, output_path, speed=1.0, ref_text=None,
-                 emotion_audio=None, emotion_alpha=1.0, **kwargs) -> bool:
+    def generate(
+        self,
+        reference_audio: str,
+        text: str,
+        output_path: str,
+        speed: float = 1.0,
+        ref_text: str | None = None,
+        emotion_audio: str | None = None,
+        emotion_alpha: float = 1.0,
+        *,
+        control: str | None = None,
+        cloning_mode: str = "controllable",
+        emo_vector: list[float] | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        denoise: bool = False,
+        use_cn_anchor: bool = False,
+        **kwargs,
+    ) -> bool:
         if not self._initialized:
             raise RuntimeError("Model not initialized. Call initialize() first.")
 
@@ -723,10 +873,15 @@ class MockEngine(TTSEngine):
             "reference_audio": str(reference_audio),
             "ref_text": ref_text,
             "speed": speed,
-            # Recorded so tests can assert which reference mode was used
-            # without inspecting audio.
             "emotion_audio": str(emotion_audio) if emotion_audio else None,
             "emotion_alpha": emotion_alpha,
+            "control": control,
+            "cloning_mode": cloning_mode,
+            "emo_vector": emo_vector,
+            "cfg_value": cfg_value,
+            "inference_timesteps": inference_timesteps,
+            "denoise": denoise,
+            "use_cn_anchor": use_cn_anchor,
             "extra": {k: str(v) for k, v in kwargs.items()},
             "timestamp": time.time(),
         })
@@ -743,11 +898,38 @@ class MockEngine(TTSEngine):
         self._write_wav(output_path, text, reference_audio, speed)
         return True
 
-    # -- helpers ---------------------------------------------------------
+    def design_voice(
+        self,
+        text: str,
+        instruct: str,
+        output_path: str,
+        *,
+        seed: int | None = None,
+        cfg_value: float | None = None,
+        inference_timesteps: int | None = None,
+        temperature: float | None = None,
+    ) -> bool:
+        if not self._initialized:
+            raise RuntimeError("Model not initialized. Call initialize() first.")
+        self.call_count += 1
+        seed_key = f"design:{instruct}:{seed if seed is not None else 0}"
+        self._append_log({
+            "call": self.call_count,
+            "mode": "design",
+            "stem": Path(output_path).stem,
+            "text": text,
+            "instruct": instruct,
+            "seed": seed,
+            "cfg_value": cfg_value,
+            "inference_timesteps": inference_timesteps,
+            "temperature": temperature,
+            "timestamp": time.time(),
+        })
+        self._write_wav(output_path, text, seed_key, 1.0)
+        return True
 
     @staticmethod
     def _bucket(key) -> float:
-        """Stable [0, 1) value derived from a string — reproducible across runs."""
         digest = hashlib.md5(str(key).encode("utf-8")).hexdigest()[:8]
         return int(digest, 16) / 0xFFFFFFFF
 
@@ -758,14 +940,12 @@ class MockEngine(TTSEngine):
             self._log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self._log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except OSError as e:
-            logger.warning("MockEngine could not write call log: %s", e)
+        except OSError as exc:
+            logger.warning("MockEngine could not write call log: %s", exc)
 
     def _write_wav(self, output_path, text, reference_audio, speed) -> None:
         duration = max(0.5, len(text) * self.CHAR_SECONDS / max(speed, 0.01))
         n_frames = int(duration * self.SAMPLE_RATE)
-        # Pitch derived from the reference so different speakers are audibly
-        # distinct when a human does spot-check a smoke run.
         freq = 180 + self._bucket(reference_audio) * 220
 
         samples = array.array("h")
@@ -796,23 +976,23 @@ def read_mock_log(log_path) -> list:
     return entries
 
 
-# Engines offered to end users. MockEngine is deliberately excluded — it is
-# registered in create_engine() but never advertised in the Web UI dropdown.
-USER_FACING_ENGINES = ("indextts2", "qwen", "fish", "voxcpm")
+# Primary user-facing engines in Web UI (VoxCPM2 + IndexTTS2 + CosyVoice3 + Qwen3-TTS).
+USER_FACING_ENGINES = ("voxcpm", "indextts2", "cosyvoice3", "qwen")
+VOICE_DESIGN_ENGINES = ("qwen_design", "voxcpm")
 
 
 def create_engine(engine_name: str = DEFAULT_ENGINE, perf: dict | None = None,
                   **kwargs) -> TTSEngine:
-    """Factory function to create a TTS engine by name.
-
-    `perf` carries the switches from DEFAULT_PERF. Engines that cannot use a
-    given switch ignore it, so callers can pass one dict regardless of engine.
-    """
+    """Factory function to create a TTS engine by name."""
     engines = {
-        "indextts2": IndexTTS2Engine,
-        "qwen": QwenTTSEngine,
-        "fish": FishSpeechEngine,
         "voxcpm": VoxCPMEngine,
+        "voxcpm_design": VoxCPMEngine,
+        "indextts2": IndexTTS2Engine,
+        "cosyvoice3": CosyVoice3Engine,
+        "cosyvoice": CosyVoice3Engine,
+        "qwen": QwenTTSEngine,
+        "qwen_design": QwenVoiceDesignEngine,
+        "fish": FishSpeechEngine,
         "mock": MockEngine,
     }
 
@@ -829,7 +1009,10 @@ def create_engine(engine_name: str = DEFAULT_ENGINE, perf: dict | None = None,
         else:
             enabled = [k for k, v in flags.items() if v]
             if enabled:
-                logger.info("Engine %r ignores performance flags: %s",
-                            engine_name, ", ".join(enabled))
+                logger.info(
+                    "Engine %r ignores performance flags: %s",
+                    engine_name,
+                    ", ".join(enabled),
+                )
 
     return engine_cls(**kwargs)

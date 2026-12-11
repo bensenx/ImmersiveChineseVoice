@@ -129,7 +129,12 @@ class Transcriber:
         else:
             compute = "float16" if device == "cuda" else "int8"
         logger.info("Loading ASR model %s on %s (%s)...", self._model_name, device, compute)
-        self._model = WhisperModel(self._model_name, device=device, compute_type=compute)
+        try:
+            self._model = WhisperModel(
+                self._model_name, device=device, compute_type=compute, local_files_only=True
+            )
+        except Exception:
+            self._model = WhisperModel(self._model_name, device=device, compute_type=compute)
         return self._model
 
     def transcribe(self, path: str) -> str:

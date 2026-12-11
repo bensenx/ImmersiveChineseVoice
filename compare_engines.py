@@ -173,47 +173,47 @@ def run_engine_on_samples(engine_name, samples, output_dir):
     engine.initialize()
 
     results = []
-    for i, sample in enumerate(samples):
-        out_path = output_dir / f"{i:02d}_{sample['filename']}.wav"
-        logger.info(f"  [{i+1}/{len(samples)}] {sample['text'][:30]}...")
+    try:
+        for i, sample in enumerate(samples):
+            out_path = output_dir / f"{i:02d}_{sample['filename']}.wav"
+            logger.info(f"  [{i+1}/{len(samples)}] {sample['text'][:30]}...")
 
-        # Convert reference audio to WAV if needed
-        ref_wav = output_dir / f"_ref_{i:02d}.wav"
-        convert_audio_to_wav(sample["source_audio"], str(ref_wav))
+            # Convert reference audio to WAV if needed
+            ref_wav = output_dir / f"_ref_{i:02d}.wav"
+            convert_audio_to_wav(sample["source_audio"], str(ref_wav))
 
-        start = time.time()
-        success = engine.generate(
-            reference_audio=str(ref_wav),
-            text=sample["text"],
-            output_path=str(out_path),
-            speed=1.0,
-            ref_text=sample.get("english_text"),
-        )
-        elapsed = time.time() - start
+            start = time.time()
+            success = engine.generate(
+                reference_audio=str(ref_wav),
+                text=sample["text"],
+                output_path=str(out_path),
+                speed=1.0,
+                ref_text=sample.get("english_text"),
+            )
+            elapsed = time.time() - start
 
-        result = {
-            "index": i,
-            "success": success,
-            "generation_time": round(elapsed, 2),
-            "output_path": str(out_path) if success else None,
-        }
+            result = {
+                "index": i,
+                "success": success,
+                "generation_time": round(elapsed, 2),
+                "output_path": str(out_path) if success else None,
+            }
 
-        if success and out_path.exists():
-            try:
-                import wave
-                with wave.open(str(out_path), "r") as wf:
-                    frames = wf.getnframes()
-                    rate = wf.getframerate()
-                    result["duration"] = round(frames / rate, 2)
-            except Exception:
-                result["duration"] = None
+            if success and out_path.exists():
+                try:
+                    import wave
+                    with wave.open(str(out_path), "r") as wf:
+                        frames = wf.getnframes()
+                        rate = wf.getframerate()
+                        result["duration"] = round(frames / rate, 2)
+                except Exception:
+                    result["duration"] = None
 
-        results.append(result)
-        logger.info(f"    {'OK' if success else 'FAIL'} ({elapsed:.1f}s)")
-
-    # Shutdown if engine supports it
-    if hasattr(engine, "shutdown"):
-        engine.shutdown()
+            results.append(result)
+            logger.info(f"    {'OK' if success else 'FAIL'} ({elapsed:.1f}s)")
+    finally:
+        if hasattr(engine, "shutdown"):
+            engine.shutdown()
 
     return results
 
@@ -313,8 +313,8 @@ th { background: #f0f0f0; }
 
 def main():
     parser = argparse.ArgumentParser(description="A/B comparison between TTS engines")
-    parser.add_argument("--engines", nargs="+", default=["indextts2", "fish"],
-                        help="Engines to compare (default: indextts2 fish)")
+    parser.add_argument("--engines", nargs="+", default=["voxcpm", "indextts2"],
+                        help="Engines to compare (e.g. voxcpm indextts2 cosyvoice3 qwen)")
     parser.add_argument("--samples", type=int, default=10,
                         help="Number of test samples (default: 10)")
     parser.add_argument("--english-csv", type=str, default=None,

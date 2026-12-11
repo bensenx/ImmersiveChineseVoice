@@ -33,11 +33,13 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from audio_fx import apply_vocal_fx_preset, normalize_to_target_dbfs
 from tts_engine import DEFAULT_ENGINE
 from utils import (
     GenerationManifest, convert_audio_to_wav, get_pinyin_text, run_runalip,
 )
 from voice_bank import build_bank_from_files, build_voice_bank
+from voice_profiles import get_skyrim_pinyin
 from yakitori_pack import process_single_file
 
 logger = logging.getLogger(__name__)
@@ -97,11 +99,16 @@ class StudioJob:
     lines: list[StudioLine]
     plugin: str
     voice_type: str
-    reference: Path
-    output_dir: Path
+    reference: Path | None = None
+    output_dir: Path = Path(".")
     engine_name: str = DEFAULT_ENGINE
     speed: float = 1.0
     emotion_alpha: float = 1.0
+    designed_voice_id: str = ""
+    control: str = ""
+    fx_preset: str = "none"
+    cfg_value: float = 2.1
+    inference_timesteps: int = 16
     extras: dict = field(default_factory=dict)
 
 
@@ -204,8 +211,23 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
 
     if not todo:
         return results
-    if not Path(job.reference).exists():
-        raise FileNotFoundError(f"Reference audio missing: {job.reference}")
+
+    resolved_ref: Path | None = Path(job.reference) if job.reference else None
+    effective_control = job.control
+    effective_fx = job.fx_preset
+    if job.designed_voice_id:
+        from voice_design import DesignedVoiceStore
+        dv = DesignedVoiceStore.load().get(job.designed_voice_id)
+        if dv is None or not Path(dv.wav_path).is_file():
+            raise FileNotFoundError(f"Designed voice not found in library: {job.designed_voice_id}")
+        resolved_ref = Path(dv.wav_path)
+        if not effective_control and dv.recommended_control:
+            effective_control = dv.recommended_control
+        if (not effective_fx or effective_fx == "none") and dv.recommended_fx != "none":
+            effective_fx = dv.recommended_fx
+
+    if resolved_ref is None or not resolved_ref.exists():
+        raise FileNotFoundError(f"Reference audio missing: {resolved_ref}")
 
     engine = _get_engine(job.engine_name)
     output_dir = Path(job.output_dir)
@@ -214,6 +236,13 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
 
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
+        ref_for_tts = resolved_ref
+        if ref_for_tts.suffix.lower() != ".wav":
+            decoded_ref = tmp / "_studio_ref.wav"
+            if not convert_audio_to_wav(ref_for_tts, decoded_ref, temp_dir=tmp):
+                raise RuntimeError(f"无法解码参考音频文件：{ref_for_tts}")
+            ref_for_tts = decoded_ref
+
         # Runalip walks <src_voice_root>/<Plugin>/<VoiceType>/<File Name>, so
         # the root handed to it must be the sound/voice root — see CLAUDE.md.
         voice_root = tmp / "sound" / "voice"
@@ -226,8 +255,22 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
                 progress("tts", n, len(todo), line.file_name)
             out_wav = wav_dir / f"{line.stem}.wav"
             try:
+                gen_kwargs: dict = {
+                    "reference_audio": str(ref_for_tts),
+                    "text": line.text,
+                    "output_path": str(out_wav),
+                    "speed": job.speed,
+                }
+                if effective_control:
+                    gen_kwargs["control"] = effective_control
+                if job.cfg_value is not None:
+                    gen_kwargs["cfg_value"] = job.cfg_value
+                if job.inference_timesteps is not None:
+                    gen_kwargs["inference_timesteps"] = job.inference_timesteps
+                ok = engine.generate(**gen_kwargs)
+            except TypeError:
                 ok = engine.generate(
-                    reference_audio=str(job.reference),
+                    reference_audio=str(ref_for_tts),
                     text=line.text,
                     output_path=str(out_wav),
                     speed=job.speed,
@@ -239,6 +282,9 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
             if not ok or not out_wav.exists():
                 results.append(StudioResult(line.file_name, line.text, error="TTS 生成失败"))
                 continue
+            if effective_fx and effective_fx != "none":
+                apply_vocal_fx_preset(out_wav, effective_fx)
+            normalize_to_target_dbfs(out_wav, target_dbfs=-17.5)
             generated.append((line, out_wav))
 
         if generated:
@@ -255,7 +301,7 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
                     "Dialogue 1": "",
                     # Phonemes, not characters. Chinese must be pinyin or
                     # Runalip silently emits nothing; Latin text passes through.
-                    "Dialogue 2": get_pinyin_text(line.text),
+                    "Dialogue 2": get_skyrim_pinyin(line.text),
                 } for line, _wav in generated],
                 src_voice_root=str(voice_root),
                 label="voice_studio",
@@ -294,8 +340,11 @@ def _record(job: StudioJob, done: list[StudioResult]) -> None:
         return
     manifest = GenerationManifest(
         manifest_path=Path(job.output_dir) / "generation_manifest.json")
+    ref_label = job.designed_voice_id or (Path(job.reference).name if job.reference else "")
     params = {"engine": job.engine_name, "source": "voice_studio",
-              "reference": Path(job.reference).name}
+              "reference": ref_label}
+    if job.control:
+        params["control"] = job.control
     for result in done:
         manifest.record(
             GenerationManifest.make_key(job.plugin, job.voice_type,
