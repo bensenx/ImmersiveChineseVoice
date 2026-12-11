@@ -1,0 +1,31 @@
+# Changelog
+
+## 4.1.0 - 2026-12-10
+
+### Features
+- **48 kHz Velvet Impulse-Response Reverb & Wet-Cloning Pipeline (`audio_fx.py`, `mo2_pipeline.py`)**: Automatically detect reverberant/ambient-bed recordings (`analyze_spatial_acoustics`), disable dry Mandarin anchor dilution on wet voices, switch continuous ambient-drone voices (e.g. Azura, undead spirits) to `VoxCPM2` Ultimate latent cloning, and replace pitch-shifting reverb filters with zero-pitch-shift 48 kHz parallel Velvet IR convolution (`afir`) + unmodulated Haas stereo widening.
+- **35 ms Leading Breath / Laugh Lossless Splice (`audio_fx.py`)**: Automatically detect pre-speech laughter, sighs, and `Shh!` cues in original English dialogue, locate the pre-consonant silence valley, and crossfade seamlessly into synthesized Chinese speech with a 35 ms equal-power `cos²` window.
+- **From-Scratch Voice Design ("Design-Then-Lock", `voice_design.py`)**: Integrate `Qwen3-TTS-12Hz-1.7B-VoiceDesign` to cast custom 10s character master seeds from natural-language persona prompts for unvoiced mods and lock them into `DesignedVoiceStore` for consistent `VoxCPM2` batch acting.
+- **Pre-TTS Script Trap Diagnostics & Standalone Showcase HTML (`filter_logic.py`, `comparison_page.py`)**: Automatically flag mistranslated English interjections (e.g. `He, he, he.` → `他，他，他。`) and repeated-character tone-slurring traps before synthesis, and export interactive offline CN/EN/Before-After comparison web pages (`icv_ctl.py export-showcase` & Web UI).
+- **Bundled Portable `uv.exe` & 4-Tier Python Bootstrap (`install_dependencies.bat`, `scripts/build_release.py`)**: Bundle `Tools/uv/uv.exe` in release archives so bare-metal Windows installs never depend on GitHub to bootstrap `uv`, prioritize local Python 3.11 / root `.venv` offline reuse, add `[3] Skip standalone Python download` option, and cascade across `NJU (astral-sh)` → `Alibaba npmmirror` → `Astral Cloudflare` → `GitHub Direct` (VPN-compatible).
+
+### Fixes
+- **Eliminate `Invalid gzip header` (`5.79 KiB`) Installer Deadlock (`install_dependencies.bat`, `voxcpm/setup_env.bat`)**: Remove stale `indygreg/python-build-standalone` mirror URL that returned HTML error pages for 2026 CPython tags and trapped VPN users on a single hardcoded mirror.
+- **Strict Per-Engine Virtualenv Isolation & Space-Safe Paths (`install_dependencies.bat`)**: Bind every `uv pip` command explicitly to `--python ".venv\Scripts\python.exe"` so engine packages can never spill into the root `.venv`, enable `UV_LINK_MODE=copy` to silence cross-drive hardlink warnings, and preserve quoted `--cache-dir` paths when extracted into Nexus folders containing spaces.
+- **Complete IndexTTS2 Metadata in Clean Releases (`scripts/build_release.py`)**: Include `index-tts/README.md`, `LICENSE*`, and `uv.lock` in staged releases so `hatchling` never fails during first-time `uv sync`.
+
+---
+
+## 4.0.0 - 2026-12-03
+
+### Features
+- **Unified Offline Web UI & Zero-CSV Direct ESP Parser (`web_ui.py`, `mo2_integration/esp_parser.py`)**: Parse Skyrim `.esp`/`.esm`/`.esl`, `.ILSTRINGS` (loose & BSA), `.mohidden` backups, MO2 download archives, and Dynamic String Distributor (`DSD`) JSON translations directly without requiring manual CSV exports.
+- **4-Stage Speaker-Clustered Pipeline, Voice Bank & Voice Lab (`mo2_pipeline.py`, `voice_bank.py`, `voice_profiles.py`)**: Introduce golden speaker reference aggregation, `(Plugin, VoiceType)` batch clustering, live A/B speaker auditioning in Voice Lab, Voice Studio for unvoiced mods, DBVO & `sound/fx` integration, and canonical 3-tuple `(Plugin, VoiceType, Stem)` state isolation.
+- **Fun-CosyVoice3-0.5B Support & Antigravity Multimodal Director Skill (`cosyvoice/worker.py`, `icv_ctl.py`, `.agents/skills/skyrim-voice-director/`)**: Add lightweight ~3.5 GB VRAM CosyVoice3 engine adapter, ModelScope + HF-Mirror dual-source weight downloader, and structured Agent CLI/Skill.
+
+---
+
+## 3.1.0 - 2026-05-15
+
+### Features
+- **Slim On-Demand Release (~97% Smaller Download)**: Decouple multi-GB TTS weights from the core archive into `install_dependencies.bat` with multi-engine selection and Chinese-first bilingual Web UI.

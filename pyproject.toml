@@ -1,7 +1,7 @@
 [project]
 name = "chinesevoiceproject"
-version = "0.1.0"
-description = "Add your description here"
+version = "4.1.0"
+description = "MandarinBorn / Immersive Chinese Voice — Automated local AI Chinese dubbing workbench for Skyrim SE/AE"
 readme = "README.md"
 requires-python = ">=3.10,<3.12"
 dependencies = [
