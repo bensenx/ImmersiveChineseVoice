@@ -103,7 +103,9 @@ def stub_external_tools(monkeypatch):
         pack_calls.append({"wav": str(wav_path), "out": str(output_path), "mode": mode})
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(b"FUZE" + wav_path.read_bytes()[:64])
+        import struct
+        lip = Path(lip_path).read_bytes() if lip_path and Path(lip_path).is_file() else b""
+        output_path.write_bytes(struct.pack("<4sII", b"FUZE", 1, len(lip)) + lip + wav_path.read_bytes())
         return True
 
     # Both modules import the tools by name, so both bindings need replacing.

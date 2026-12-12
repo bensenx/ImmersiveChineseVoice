@@ -25,6 +25,7 @@ CORE_FILES = (
     "voice_bank.py",
     "voice_design.py",
     "voice_profiles.py",
+    "director_audio.py",
     "voice_studio.py",
     "comparison_page.py",
     "audio_fx.py",

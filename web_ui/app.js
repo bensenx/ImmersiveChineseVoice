@@ -2217,8 +2217,12 @@ function openEditModal(item) {
     `${item.plugin} / ${item.voice_type} / ${item.stem}`;
   document.getElementById("edit-text").value = item.chinese_text || "";
   document.getElementById("edit-style").value = item.style_override || "";
+  const mode = document.getElementById("edit-mode");
+  mode.value = item.style_override == null ? "inherit" : item.style_override === "" ? "neutral" : "custom";
+  document.getElementById("edit-style").oninput = e => mode.value = e.target.value.trim() ? "custom" : "inherit";
+  document.getElementById("edit-tail").value = item.splice_tail_from_sec || 0;
   const spliceEl = document.getElementById("edit-splice");
-  if (spliceEl) spliceEl.value = item.splice_prefix_sec ? Number(item.splice_prefix_sec).toFixed(2) : "";
+  if (spliceEl) spliceEl.value = item.splice_prefix_sec ? Number(item.splice_prefix_sec).toFixed(3) : "";
   document.getElementById("edit-modal-status").textContent = "";
   setEditModalBusy(false);
   document.getElementById("edit-modal").classList.remove("hidden");
@@ -2237,6 +2241,7 @@ function setEditModalBusy(busy) {
   document.getElementById("edit-style").disabled = busy;
   const spliceEl = document.getElementById("edit-splice");
   if (spliceEl) spliceEl.disabled = busy;
+  for (const id of ["edit-mode","edit-tail"]) document.getElementById(id).disabled = busy;
 }
 
 const detectSpliceBtn = document.getElementById("btn-detect-splice");
@@ -2280,7 +2285,13 @@ document.getElementById("btn-regen-confirm").addEventListener("click", () => {
   const styleVal = document.getElementById("edit-style").value.trim();
   const spliceEl = document.getElementById("edit-splice");
   const spliceRaw = spliceEl ? spliceEl.value.trim() : "";
-  const spliceVal = spliceRaw !== "" ? parseFloat(spliceRaw) : null;
+  const spliceVal = Number(spliceRaw);
+  const mode = document.getElementById("edit-mode").value;
+  const tail = Number(document.getElementById("edit-tail").value);
+  if (mode === "custom" && !styleVal || spliceVal < 0 || tail < 0 || tail > 0 && tail <= spliceVal) {
+    document.getElementById("edit-modal-status").textContent = "请检查语气与前后切点 / Check style and cuts";
+    return;
+  }
   setEditModalBusy(true);
   document.getElementById("edit-modal-status").textContent = "⏳ " + t("modal.edit.regenerating");
   socket.emit("regenerate_voice", {
@@ -2289,17 +2300,20 @@ document.getElementById("btn-regen-confirm").addEventListener("click", () => {
     voice_type: item.voice_type,
     plugin: item.plugin,
     new_text: newText,
-    style_override: styleVal,
+    style_override: mode === "inherit" ? null : mode === "neutral" ? "" : styleVal,
+    splice_tail_from_sec: tail,
     splice_prefix_sec: (spliceVal !== null && !Number.isNaN(spliceVal)) ? spliceVal : null,
   });
 });
 
-socket.on("regen_complete", ({ key, stem, new_text, style_override, has_override, gen_duration, orig_duration }) => {
+socket.on("regen_complete", ({ key, stem, new_text, splice_prefix_sec, splice_tail_from_sec, style_override, has_override, gen_duration, orig_duration }) => {
   const lookupKey = key || stem;
   const it = state.previewItems.find(p => itemKey(p) === lookupKey || (!key && p.stem === stem));
   if (it) {
     it.chinese_text = new_text;
     if (style_override !== undefined) it.style_override = style_override;
+    it.splice_prefix_sec = splice_prefix_sec ?? it.splice_prefix_sec;
+    it.splice_tail_from_sec = splice_tail_from_sec ?? it.splice_tail_from_sec;
     if (gen_duration !== undefined) it.gen_duration = gen_duration;
     if (orig_duration !== undefined) it.orig_duration = orig_duration;
     it.has_override = !!has_override;

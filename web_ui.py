@@ -588,9 +588,12 @@ def api_qa():
         mo2_path=mo2_path,
         csv_path=csv_path or None,
         decode_audio_stats=decode_stats,
-        limit=300,
+        transcribe=request.args.get("asr") == "1",
+        limit=0,
     )
-    return jsonify({"ok": True, "items": items})
+    offset = max(0, request.args.get("offset", 0, type=int))
+    size = min(1000, max(1, request.args.get("limit", 300, type=int)))
+    return jsonify({"ok": True, "total": len(items), "items": items[offset:offset+size]})
 
 
 @app.route("/api/pack_archive", methods=["POST"])
@@ -1209,14 +1212,17 @@ def on_start_process(data):
 
     def progress_cb(file_name: str, voice_type: str, plugin: str):
         tracker.advance(file_name, voice_type, plugin)
-        session.mark_complete(make_voice_key(plugin, voice_type, file_name))
-        session.save()
+        # Completion is recorded only after the installed output passes validation.
         socketio.emit("progress", {
             "phase": session.phase,
             "overall_completed": len(session.completed_files),
             "overall_total": len(session.work_list),
             **tracker.snapshot(),
         })
+
+    def verified_cb(key):
+        session.mark_complete(key)
+        session.save()
 
     def phase_cb(phase: str):
         session.phase = phase
@@ -1232,12 +1238,15 @@ def on_start_process(data):
                 work_list=todo,
                 output_mod_dir=output_dir,
                 on_progress=progress_cb,
+                on_verified=verified_cb,
                 on_phase_change=phase_cb,
                 should_pause=should_pause,
                 engine_name=engine_name,
                 perf=perf,
             )
-            if summary["paused"]:
+            if summary["paused"] or summary["skipped_error"]:
+                if summary["skipped_error"]:
+                    socketio.emit("error", {"message": f"{summary['skipped_error']} 条失败，保留原文件和可恢复进度", "recoverable": True})
                 session.pause()
                 socketio.emit("paused", {
                     "completed": len(session.completed_files),
@@ -1290,103 +1299,12 @@ def _collect_preview_items(mo2_path: Path, csv_path_raw: str) -> dict:
             "message": f"No generated voices found at {voice_root}.",
         }
 
-    source_map = load_source_map(output_dir)
-    text_overrides = load_text_overrides(output_dir)
-    style_overrides = load_style_overrides(output_dir)
-    splice_overrides = load_splice_overrides(output_dir)
-    manifest = GenerationManifest(manifest_path=output_dir / "generation_manifest.json")
-
-    for src in source_map.values():
-        try:
-            register_preview_root(Path(src).parent)
-        except Exception:
-            pass
-
-    fuz_entries: list[tuple[Path, Path, str, str, str, str]] = []
-    needs_coverage = False
-    for fuz_path in voice_root.rglob("*.fuz"):
-        rel = fuz_path.relative_to(voice_root)
-        parts = rel.parts
-        if len(parts) < 3:
-            continue
-        plugin, voice_type, stem = parts[0], parts[1], fuz_path.stem
-        key = make_voice_key(plugin, voice_type, stem)
-        fuz_entries.append((fuz_path, rel, plugin, voice_type, stem, key))
-        if (
-            _lookup_3tuple_or_stem(text_overrides, plugin, voice_type, stem) is None
-            and not manifest.get_text(key)
-        ):
-            needs_coverage = True
-
-    coverage = None
-    if needs_coverage:
-        coverage = resolve_output_voices_coverage(
-            mo2_path,
-            csv_path_raw or None,
-            [Path("sound/voice") / rel for _, rel, _, _, _, _ in fuz_entries],
-        )
-
-    items = []
-    backfilled_any = False
-    for fuz_path, _rel, plugin, voice_type, stem, key in fuz_entries:
-        override_val = _lookup_3tuple_or_stem(text_overrides, plugin, voice_type, stem)
-        manifest_val = manifest.get_text(key)
-        cov_val = (
-            coverage.get_chinese(stem, plugin=plugin, voice_type=voice_type)
-            if (coverage and override_val is None and not manifest_val)
-            else None
-        )
-        if cov_val and not manifest_val:
-            if manifest.backfill_text(key, cov_val):
-                backfilled_any = True
-        chinese_text = override_val or manifest_val or cov_val or ""
-        orig_path = resolve_source_path(source_map, plugin, voice_type, stem)
-
-        # True RIFF/FUZE playback duration check (zero FFmpeg cost, immune to WAV-vs-FUZ compression ratio)
-        fuz_bytes = fuz_path.stat().st_size
-        gen_dur = fast_audio_duration_seconds(fuz_path)
-        orig_dur = (
-            fast_audio_duration_seconds(orig_path)
-            if (orig_path and Path(orig_path).exists())
-            else None
-        )
-        suspicion = 0.0
-        qa_flags: list[str] = []
-        if fuz_bytes < 900 or (gen_dur is not None and gen_dur < 0.22):
-            suspicion += 50.0
-            qa_flags.append("文件极小")
-        if gen_dur is not None and orig_dur is not None and orig_dur >= 1.0:
-            ratio = gen_dur / orig_dur
-            if ratio > 2.8 or ratio < 0.25:
-                suspicion += min(40.0, abs(ratio - 1.0) * 15.0)
-                qa_flags.append(f"时长比 {ratio:.1f}x")
-
-        items.append({
-            "key": key,
-            "stem": stem,
-            "voice_type": voice_type,
-            "plugin": plugin,
-            "chinese_text": chinese_text,
-            "source_path": str(fuz_path),
-            "original_path": orig_path,
-            "gen_duration": gen_dur,
-            "orig_duration": orig_dur,
-            "has_override": override_val is not None or key in style_overrides or key in splice_overrides,
-            "style_override": style_overrides.get(key),
-            "splice_prefix_sec": splice_overrides.get(key, 0.0),
-            "suspicion_score": round(suspicion, 1),
-            "qa_flags": qa_flags,
-        })
-
-    if backfilled_any:
-        manifest.save()
-
-    items.sort(key=lambda x: (x["plugin"], x["voice_type"], x["stem"]))
+    items = inspect_output_qa(output_dir, mo2_path=mo2_path, csv_path=csv_path_raw or None, limit=0)
     register_preview_root(voice_root)
-    return {
-        "items": items,
-        "output_dir": str(output_dir),
-    }
+    for item in items:
+        if item["original_path"]:
+            register_preview_root(Path(item["original_path"]).parent)
+    return {"items": items, "output_dir": str(output_dir)}
 
 
 @socketio.on("load_output_voices")
@@ -1414,8 +1332,9 @@ def on_regenerate_voice(data):
         style_arg = (
             ...
             if raw_style is Ellipsis
-            else (None if raw_style is None or str(raw_style).strip() == "" else str(raw_style).strip())
+            else (None if raw_style is None else str(raw_style).strip())
         )
+        tail_arg = data.get("splice_tail_from_sec")
         raw_splice = data.get("splice_prefix_sec")
         splice_arg = float(raw_splice) if (raw_splice is not None and str(raw_splice).strip() != "") else None
         key = make_voice_key(plugin, voice_type, stem)
@@ -1451,6 +1370,7 @@ def on_regenerate_voice(data):
                 output_mod_dir=output_dir,
                 engine_name=engine_name,
                 splice_prefix_sec=splice_arg,
+                splice_tail_from_sec=float(tail_arg) if tail_arg is not None else None,
                 style_override=style_arg,
             )
             gen_dur = fast_audio_duration_seconds(final_fuz)
@@ -1461,6 +1381,7 @@ def on_regenerate_voice(data):
                 "new_text": new_text,
                 "style_override": None if style_arg is Ellipsis else style_arg,
                 "splice_prefix_sec": splice_arg,
+                "splice_tail_from_sec": tail_arg,
                 "has_override": True,
                 "gen_duration": gen_dur,
                 "orig_duration": orig_dur,

@@ -466,7 +466,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
     )
     summary["skipped_before_run"] = skipped
     summary["output_dir"] = str(out_dir)
-    return _emit({"ok": True, **summary})
+    ok = not summary["skipped_error"]
+    return _emit({"ok": ok, **summary}, exit_code=0 if ok else 1)
 
 
 def _resolve_cli_allowed_keys(args: argparse.Namespace) -> set[str] | None:
@@ -485,16 +486,18 @@ def cmd_qa(args: argparse.Namespace) -> int:
         out_dir,
         mo2_path=mo2,
         csv_path=getattr(args, "csv", None) or None,
-        decode_audio_stats=args.decode,
+        decode_audio_stats=args.decode or args.decode_all or args.analyse,
+        transcribe=args.asr,
+        asr_device=args.asr_device,
         limit=args.top,
         plugins=getattr(args, "plugins", None),
         voice_types=getattr(args, "voice_types", None),
         allowed_keys=allowed_keys,
     )
-    if args.decode:
+    if args.decode or args.decode_all:
         qa_dir = PROJECT_ROOT / "Temp" / "agent_qa"
         qa_dir.mkdir(parents=True, exist_ok=True)
-        for entry in items[: min(len(items), 25)]:
+        for entry in (items if args.decode_all else items[:25]):
             if entry["suspicion_score"] <= 0 and not args.decode_all:
                 continue
             gen_wav = qa_dir / f"{entry['plugin']}_{entry['voice_type']}_{entry['stem']}_gen.wav"
@@ -767,6 +770,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_qa.add_argument("--csv", default="")
     s_qa.add_argument("--decode", action="store_true", help="Decode suspect FUZ & original audio to WAV for ear QA")
     s_qa.add_argument("--decode-all", action="store_true")
+    s_qa.add_argument("--analyse", action="store_true", help="Analyse all selected clips before ranking")
+    s_qa.add_argument("--asr", action="store_true", help="Full local Mandarin transcript and timing QA")
+    s_qa.add_argument("--asr-device", choices=("auto", "cpu", "cuda"), default="auto")
     s_qa.add_argument("--top", type=int, default=40)
     _add_output_scope_filters(s_qa)
 

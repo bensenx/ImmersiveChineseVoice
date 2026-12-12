@@ -851,15 +851,20 @@
       <textarea id="edit-text" rows="4" class="text-area"></textarea>
       <div class="field-group" style="margin-top:.6rem;">
         <label for="edit-style" class="field-label" data-i18n="modal.edit.style_label">单句临时语气覆盖（可选，留空继承角色默认风格）</label>
+        <select id="edit-mode" class="text-input" aria-label="语气模式">
+          <option value="inherit">继承角色 / Inherit</option><option value="neutral">无提示 / Neutral</option><option value="custom">自定义 / Custom</option>
+        </select>
         <input id="edit-style" class="text-input" type="text" placeholder="例如：克制着委屈与心痛、语调低落轻柔的少女语气" data-i18n-attr="placeholder:modal.edit.style_ph">
       </div>
       <div class="field-group" style="margin-top:.6rem;">
         <label for="edit-splice" class="field-label" data-i18n="modal.edit.splice_label">前导原声笑声 / 叹气无损拼接秒数（可选，0 表示不拼接）</label>
         <div class="input-with-action">
-          <input id="edit-splice" class="text-input" type="number" step="0.02" min="0" max="5" placeholder="0.00">
+          <input id="edit-splice" class="text-input" type="number" step="0.001" min="0" placeholder="0.00">
           <button type="button" id="btn-detect-splice" class="btn-secondary btn-sm" data-i18n="modal.edit.btn_detect_splice">🔍 自动检测气口切点</button>
         </div>
       </div>
+      <label for="edit-tail" class="field-label">保留原声句尾，从此秒开始 / Original tail from (s)</label>
+      <input id="edit-tail" class="text-input" type="number" step="0.001" min="0" placeholder="0">
       <p id="edit-modal-status" class="modal-status"></p>
       <div class="modal-actions">
         <button type="button" id="btn-regen-cancel" class="btn-secondary" data-i18n="modal.edit.btn_cancel">取消</button>

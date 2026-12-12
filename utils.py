@@ -152,11 +152,20 @@ def convert_audio_to_wav(source_path, output_wav_path, temp_dir=None, sample_rat
         temp_dir = PROJECT_ROOT / "temp_processing"
         temp_dir.mkdir(exist_ok=True)
 
+    if Path(source_path).suffix.lower() in (".fuz", ".xwm", ".wav"):
+        try:
+            from director_audio import atomic_write, av_decode
+            data = av_decode(source_path, sample_rate, cache=Path(source_path).suffix.lower() != ".wav")
+            atomic_write(Path(output_wav_path), data)
+            return True
+        except Exception as exc:
+            logger.debug("PyAV failed for %s, trying FFmpeg: %s", source_path, exc)
+
     temp_xwm = None
     input_path = source_path
 
     if Path(source_path).suffix.lower() == '.fuz':
-        temp_xwm = Path(temp_dir) / f"{Path(source_path).stem}_temp_{os.getpid()}.xwm"
+        temp_xwm = Path(temp_dir) / f"icv-{os.urandom(12).hex()}.xwm"
         if extract_fuz_audio(source_path, temp_xwm):
             input_path = temp_xwm
         else:
@@ -306,6 +315,7 @@ def run_runalip(csv_rows, src_voice_root, label="default"):
 
     # Write Runalip CSV
     output_base = Path(src_voice_root).parent.parent  # Go up from sound/voice to Output_CN
+    label = re.sub(r"[^a-zA-Z0-9_-]", "_", label)[:40] + "_" + os.urandom(6).hex()
     runalip_csv_path = output_base / f"runalip_{label}.csv"
     csv_headers = ["State", "Plugin", "File Name", "Voice Type", "Dialogue 1", "Dialogue 2"]
 
@@ -334,17 +344,15 @@ def run_runalip(csv_rows, src_voice_root, label="default"):
             text=True, encoding='utf-8', cwd=str(output_base),
         )
 
-        line_count = 0
-        for line in proc.stdout:
-            line_count += 1
-            if line_count < 10 or line_count % 100 == 0:
-                print(f"[Runalip] {line.strip()}")
         try:
-            proc.wait(timeout=300)
+            output, _ = proc.communicate(timeout=300)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.communicate()
             logger.error("Runalip timed out after 300s, killed process.")
             return 0
+        if proc.returncode:
+            logger.warning("Runalip exit %s: %s", proc.returncode, output[-500:])
 
         # Move generated LIP files back to voice root
         for lip_file in lip_gen_dir.rglob("*.lip"):
@@ -502,8 +510,8 @@ class GenerationManifest:
         self._acquire_lock()
         try:
             data = {"entries": self._entries}
-            with open(self._path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            from director_audio import save_json
+            save_json(self._path, data)
             self._dirty = False
         finally:
             self._release_lock()

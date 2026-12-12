@@ -28,6 +28,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
+import director_audio as da
 from audio_fx import (
     analyze_spatial_acoustics,
     analyze_wav_acoustics,
@@ -506,6 +507,7 @@ class WorkItem:
     kind: str = "voice"         # "voice" | "dbvo" | "fx"
     splice_prefix_sec: float = 0.0
     splice_tail_from_sec: float = 0.0
+    spoken_text: str = ""
     style_override: str | None = None  # None = inherit VoiceProfile.control; "" = force neutral
 
     @property
@@ -647,7 +649,7 @@ def load_source_map(output_mod_dir: Path) -> dict[str, str]:
 def save_source_map(output_mod_dir: Path, mapping: dict[str, str]) -> None:
     path = Path(output_mod_dir) / SOURCE_MAP_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(mapping, indent=2, ensure_ascii=False), encoding="utf-8")
+    da.save_json(path, mapping)
 
 
 def resolve_source_path(source_map: dict[str, str], plugin: str, voice_type: str, stem: str) -> str:
@@ -1252,10 +1254,7 @@ def filter_completed(
     todo: list[WorkItem] = []
     for item in work_list:
         profile = profile_store.resolve(item.plugin, item.voice_type)
-        params = _manifest_params(
-            engine_name, perf, profile, item.style_override,
-            item.splice_prefix_sec, item.splice_tail_from_sec,
-        )
+        params = _work_params(item, profile, profile_store, engine_name, perf)
         key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
         if manifest.should_generate(
             key,
@@ -1280,7 +1279,7 @@ def _build_runalip_csv_rows(work_list: list[WorkItem]) -> list[dict]:
             "File Name": f"{item.stem}.wav",
             "Voice Type": vt_col,
             "Dialogue 1": "",
-            "Dialogue 2": get_skyrim_pinyin(item.chinese_text),
+            "Dialogue 2": get_skyrim_pinyin(item.spoken_text or item.chinese_text),
         })
     return rows
 
@@ -1297,6 +1296,8 @@ def _lip_and_pack(
 
     lip_items = [it for it in items if it.kind in ("voice", "dbvo")]
     if lip_items:
+        for it in lip_items:
+            working_wav_path(output_mod_dir, it).with_suffix(".lip").unlink(missing_ok=True)
         if on_phase_change:
             on_phase_change("lip")
 
@@ -1324,26 +1325,12 @@ def _lip_and_pack(
         lip_path = wav_path.with_suffix(".lip")
         final_out = output_fuz_path(output_mod_dir, it)
 
-        if it.kind == "fx":
-            if final_out.suffix.lower() == ".xwm":
-                process_single_file(wav_path=wav_path, output_path=final_out, lip_path=lip_path, mode="xwm")
-            else:
-                shutil.copy2(str(wav_path), str(final_out))
-            return it if final_out.exists() else None
-
-        if it.kind == "dbvo" and final_out.suffix.lower() == ".wav":
-            shutil.copy2(str(wav_path), str(final_out))
-            if lip_path.exists():
-                shutil.copy2(str(lip_path), str(final_out.with_suffix(".lip")))
-            return it if final_out.exists() else None
-
-        process_single_file(
-            wav_path=wav_path,
-            output_path=final_out,
-            lip_path=lip_path,
-            mode="fuz",
-        )
-        return it if final_out.exists() else None
+        try:
+            da.publish_checked(wav_path, final_out, lip_path, process_single_file)
+            return it
+        except Exception:
+            logger.exception("Pack rejected for %s. Keeping previous file and working WAV.", it.key)
+            return None
 
     packed: list[WorkItem] = []
     if len(items) <= 4:
@@ -1359,20 +1346,40 @@ def _lip_and_pack(
     return packed
 
 
-def _recover_orphan_wavs(
-    work_list: list[WorkItem],
-    voice_wav_root: Path,
-    output_mod_dir: Path,
-) -> list[WorkItem]:
-    orphans = [
-        it for it in work_list
-        if working_wav_path(output_mod_dir, it).exists()
-        and not output_fuz_path(output_mod_dir, it).exists()
-    ]
-    if not orphans:
-        return []
-    logger.info("Recovering %d unpacked WAV(s) from a previous run", len(orphans))
-    return _lip_and_pack(orphans, voice_wav_root, output_mod_dir)
+def _splice(ref, out, pre, tail):
+    if not (pre or tail):
+        return
+    duration = fast_audio_duration_seconds(ref) or 0
+    if not (0 <= pre < duration and 0 <= tail < duration) or (tail and tail <= pre):
+        raise ValueError("原声切点越界或重叠")
+    if pre and not splice_original_prefix(ref, out, pre):
+        raise ValueError("句首拼接失败")
+    if tail and not splice_original_suffix(ref, out, tail):
+        raise ValueError("句尾拼接失败")
+
+
+def _work_params(item, profile, store, engine_name, perf):
+    item.spoken_text = apply_tts_text_overrides(item.chinese_text, store.pronunciation_overrides)
+    params = _manifest_params(engine_name, perf, profile, item.style_override,
+                              item.splice_prefix_sec, item.splice_tail_from_sec)
+    if item.spoken_text != item.chinese_text:
+        params["spoken_text"] = item.spoken_text
+    return params
+
+
+def _stage_key(item, params, wav):
+    return {"key": item.key, "text": item.spoken_text, "params": params,
+            "source": da.fingerprint(item.source_path), "wav": da.fingerprint(wav)}
+
+
+def _can_recover(item, params, wav):
+    if not wav.is_file():
+        return False
+    try:
+        da.read_wav(wav)
+        return da.read_json(wav.with_suffix(".stage.json")) == _stage_key(item, params, wav)
+    except Exception:
+        return False
 
 
 class _ReferenceDecodeProducer:
@@ -1573,6 +1580,7 @@ def run_generation(
     engine_name: str = DEFAULT_ENGINE,
     perf: dict | None = None,
     lip_pack_batch_size: int = DEFAULT_LIP_PACK_BATCH_SIZE,
+    on_verified: Callable[[str], None] | None = None,
 ) -> dict:
     """4-Stage pipelined synthesis + incremental async LIP/FUZ packing."""
     output_mod_dir = Path(output_mod_dir)
@@ -1599,26 +1607,43 @@ def run_generation(
                 save_ref_transcripts(output_mod_dir, ref_transcripts)
                 ref_transcripts_dirty = False
 
-    def mark_done(item: WorkItem, params: dict) -> None:
-        key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
-        manifest.record(key, item.chinese_text, params=params)
-        source_map[key] = str(item.source_path)
+    ready = {}
+    delivered = []
+    failed_pack = []
+    recovered = []
 
-    # Phase: recover stranded WAVs from a prior killed/paused run
+    def finish_batch(batch, notify=False, recovering=False):
+        packed = _lip_and_pack(batch, voice_wav_root, output_mod_dir,
+                               on_phase_change if notify else None)
+        success = {i.key for i in packed}
+        with state_lock:
+            for it in batch:
+                params = ready[it.key]
+                if it.key not in success:
+                    failed_pack.append(it.key)
+                    continue
+                manifest.record(it.key, it.chinese_text, params=params)
+                source_map[it.key] = str(it.source_path)
+                delivered.append(it.key)
+                if recovering:
+                    recovered.append(it)
+                wav = working_wav_path(output_mod_dir, it)
+                wav.with_suffix(".stage.json").unlink(missing_ok=True)
+                if on_verified:
+                    on_verified(it.key)
+        flush()
+
     if on_phase_change:
         on_phase_change("recover")
-    recovered = _recover_orphan_wavs(work_list, voice_wav_root, output_mod_dir)
-    for item in recovered:
+    stranded = []
+    for item in work_list:
         prof = profile_store.resolve(item.plugin, item.voice_type)
-        mark_done(
-            item,
-            _manifest_params(
-                engine_name, perf, prof, item.style_override,
-                item.splice_prefix_sec, item.splice_tail_from_sec,
-            ),
-        )
-    if recovered:
-        flush()
+        params = _work_params(item, prof, profile_store, engine_name, perf)
+        if _can_recover(item, params, working_wav_path(output_mod_dir, item)):
+            ready[item.key] = params
+            stranded.append(item)
+    if stranded:
+        finish_batch(stranded, recovering=True)
 
     # Pre-filter remaining items & cluster by (plugin, voice_type) for maximum GPU speaker cache hits
     pending_items: list[tuple[WorkItem, VoiceProfile, dict]] = []
@@ -1628,10 +1653,9 @@ def run_generation(
     for item in work_list:
         speaker_sources.setdefault((item.plugin.lower(), item.voice_type.lower()), []).append(item.source_path)
         prof = profile_store.resolve(item.plugin, item.voice_type)
-        params = _manifest_params(
-            engine_name, perf, prof, item.style_override,
-            item.splice_prefix_sec, item.splice_tail_from_sec,
-        )
+        if item.key in ready:
+            continue
+        params = _work_params(item, prof, profile_store, engine_name, perf)
         key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
         if not manifest.should_generate(
             key, item.chinese_text, output_fuz_path(output_mod_dir, item), params=params
@@ -1668,6 +1692,8 @@ def run_generation(
     # Decide single-worker vs multi-worker parallel GPU synthesis
     all_engines_used = {(pr.engine or engine_name) for _it, pr, _pm in pending_items} or {engine_name}
     single_engine_homogenous = len(all_engines_used) == 1
+    if single_engine_homogenous:
+        engine_name = next(iter(all_engines_used))
     num_gpu_workers = (
         _resolve_gpu_worker_count(engine_name, len(pending_items), perf)
         if single_engine_homogenous
@@ -1692,13 +1718,7 @@ def run_generation(
     def submit_pack_batch(batch: list[WorkItem], notify_phase: bool = False) -> None:
         if not batch:
             return
-        fut = pack_executor.submit(
-            _lip_and_pack,
-            list(batch),
-            voice_wav_root,
-            output_mod_dir,
-            on_phase_change if notify_phase else None,
-        )
+        fut = pack_executor.submit(finish_batch, list(batch), notify_phase)
         pending_pack_futures.append(fut)
 
     def _process_one_item(
@@ -1727,9 +1747,7 @@ def run_generation(
         else:
             spd = prof.speed
 
-        tts_text = apply_tts_text_overrides(
-            item.chinese_text, profile_store.pronunciation_overrides
-        )
+        tts_text = item.spoken_text
         out_wav = working_wav_path(output_mod_dir, item)
         out_wav.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1844,15 +1862,15 @@ def run_generation(
         if prof.loudness_match:
             match_loudness_to_reference(out_wav, ref_wav, clamp_dialogue_band=using_designed)
 
-        if item.splice_prefix_sec > 0.05:
-            splice_original_prefix(ref_wav, out_wav, item.splice_prefix_sec)
-        if item.splice_tail_from_sec > 0.05:
-            splice_original_suffix(ref_wav, out_wav, item.splice_tail_from_sec)
+        _splice(ref_wav, out_wav, item.splice_prefix_sec, item.splice_tail_from_sec)
 
+        da.save_json(out_wav.with_suffix(".stage.json"), _stage_key(item, item_params, out_wav))
         batch_to_pack: list[WorkItem] | None = None
         need_flush = False
         with state_lock:
-            mark_done(item, item_params)
+            ready[item.key] = item_params
+            if not output_fuz_path(output_mod_dir, item).exists():
+                manifest.record(item.key, item.chinese_text, status="synthesized", params=item_params)
             unpacked_batch.append(item)
             generated_count += 1
             if generated_count % MANIFEST_SAVE_INTERVAL == 0:
@@ -1917,6 +1935,7 @@ def run_generation(
             return producer.next_decoded()
 
         def _spawn_and_run_worker(worker_idx: int) -> None:
+            nonlocal skipped_error
             w_eng = create_engine(engine_name, perf=perf)
             w_eng.initialize()
             with state_lock:
@@ -1953,6 +1972,7 @@ def run_generation(
                     fut.result()
         finally:
             producer.stop()
+            pack_executor.shutdown(wait=True)
             for w_eng in extra_workers:
                 try:
                     if hasattr(w_eng, "shutdown"):
@@ -2020,6 +2040,7 @@ def run_generation(
                         ref_wav.unlink(missing_ok=True)
         finally:
             producer.stop()
+            pack_executor.shutdown(wait=True)
             # Keep primary real engine warm in cache for immediate QA regen / next mod!
             for ename, pooled_eng in list(engines_pool.items()):
                 if (
@@ -2046,8 +2067,7 @@ def run_generation(
     for fut in pending_pack_futures:
         fut.result()
     if unpacked_batch:
-        _lip_and_pack(unpacked_batch, voice_wav_root, output_mod_dir, on_phase_change)
-    pack_executor.shutdown(wait=True)
+        finish_batch(unpacked_batch, notify=True)
 
     if on_phase_change:
         on_phase_change("deploy")
@@ -2057,12 +2077,15 @@ def run_generation(
         encoding="utf-8",
     )
 
-    if not paused:
+    if not paused and not failed_pack and not skipped_error and not any(wav_root.rglob("*.stage.json")):
         shutil.rmtree(wav_root, ignore_errors=True)
 
     return {
-        "generated": generated_count,
-        "skipped_error": skipped_error,
+        "generated": len(delivered) - len(recovered),
+        "synthesized": generated_count,
+        "verified_keys": delivered,
+        "pack_failed": failed_pack,
+        "skipped_error": skipped_error + len(failed_pack),
         "skipped_existing": skipped_existing,
         "recovered": len(recovered),
         "paused": paused,
@@ -2306,8 +2329,7 @@ def regenerate_single_file(
             if splice_prefix_sec is not None
             else splices.get(make_voice_key(plugin, voice_type, stem), 0.0)
         )
-        if eff_splice > 0.05:
-            splice_original_prefix(ref_wav, out_wav, eff_splice)
+
 
         tail_splices = load_splice_tail_overrides(output_mod_dir)
         eff_tail_splice = (
@@ -2315,8 +2337,7 @@ def regenerate_single_file(
             if splice_tail_from_sec is not None
             else tail_splices.get(make_voice_key(plugin, voice_type, stem), 0.0)
         )
-        if eff_tail_splice > 0.05:
-            splice_original_suffix(ref_wav, out_wav, eff_tail_splice)
+        _splice(ref_wav, out_wav, eff_splice, eff_tail_splice)
 
         csv_rows = [{
             "State": "",
@@ -2332,22 +2353,8 @@ def regenerate_single_file(
             label=f"regen_{stem}",
         )
         lip_path = out_wav.with_suffix(".lip")
-        if not lip_path.exists():
-            logger.warning(
-                "Runalip did not produce a LIP file for %s; packing audio now (run repair-lips if FaceFXWrapper was blocked).",
-                stem,
-            )
-
         final_fuz = output_mod_dir / "sound" / "voice" / plugin / voice_type / f"{stem}.fuz"
-        final_fuz.parent.mkdir(parents=True, exist_ok=True)
-        process_single_file(
-            wav_path=out_wav,
-            output_path=final_fuz,
-            lip_path=lip_path if lip_path.exists() else None,
-            mode="fuz",
-        )
-        if not final_fuz.exists():
-            raise RuntimeError("FUZ packing failed")
+        da.publish_checked(out_wav, final_fuz, lip_path, process_single_file)
 
     save_text_override(output_mod_dir, stem, new_text, plugin=plugin, voice_type=voice_type)
     if splice_prefix_sec is not None:
@@ -2358,11 +2365,11 @@ def regenerate_single_file(
         save_style_override(output_mod_dir, plugin, voice_type, stem, style_override)
 
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
-    manifest.record(
-        GenerationManifest.make_key(plugin, voice_type, stem),
-        spoken_text,
-        params=_manifest_params(active_engine, None, prof, eff_line_style, eff_splice, eff_tail_splice),
-    )
+    logical_text = cleaned_cn if cleaned_cn and not is_pure_action else new_text
+    params = _manifest_params(active_engine, None, prof, eff_line_style, eff_splice, eff_tail_splice)
+    if spoken_text != logical_text:
+        params["spoken_text"] = spoken_text
+    manifest.record(item_key, logical_text, params=params)
     manifest.save()
     return final_fuz
 
@@ -2676,6 +2683,9 @@ def inspect_output_qa(
     mo2_path: Path | str | None = None,
     csv_path: Path | str | None = None,
     decode_audio_stats: bool = False,
+    transcribe: bool = False,
+    asr_device: str = "auto",
+    progress=None,
     limit: int = 200,
     plugins: list[str] | None = None,
     voice_types: list[str] | None = None,
@@ -2735,8 +2745,17 @@ def inspect_output_qa(
     results: list[dict] = []
     backfilled_any = False
 
-    with tempfile.TemporaryDirectory() as tmp_str:
-        tmp = Path(tmp_str)
+    from contextlib import ExitStack
+    profiles = VoiceProfileStore.load(output_mod_dir)
+    prefix, suffix = load_splice_overrides(output_mod_dir), load_splice_tail_overrides(output_mod_dir)
+    styles = load_style_overrides(output_mod_dir)
+    transcripts = load_ref_transcripts(output_mod_dir)
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        recognizer = None
+        if transcribe and fuz_entries:
+            recognizer = da.LocalASR(asr_device)
+            stack.callback(recognizer.close)
         for fuz_path, _rel, plugin, vt, stem, key in fuz_entries:
             orig_path_str = resolve_source_path(source_map, plugin, vt, stem)
             override_val = _lookup_3tuple_or_stem(text_overrides, plugin, vt, stem)
@@ -2781,8 +2800,8 @@ def inspect_output_qa(
                 suspicion += 10.0
 
             acoustics = None
-            if decode_audio_stats and suspicion > 0:
-                dec_wav = tmp / f"{stem}_qa.wav"
+            if decode_audio_stats or transcribe:
+                dec_wav = tmp / "current.wav"
                 if convert_audio_to_wav(fuz_path, dec_wav, temp_dir=tmp):
                     acoustics = analyze_wav_acoustics(dec_wav)
                     if acoustics:
@@ -2792,9 +2811,21 @@ def inspect_output_qa(
                         if acoustics["clipping_ratio"] > 0.01:
                             flags.append("clipped_output")
                             suspicion += 30.0
-                    dec_wav.unlink(missing_ok=True)
+                else:
+                    flags.append("decode_failed")
+                    suspicion += 60
 
-            results.append({
+            cleaned, _, _ = extract_stage_directions(cn_text)
+            spoken = apply_tts_text_overrides(cleaned or cn_text, profiles.pronunciation_overrides)
+            row = {
+                "source_path": str(fuz_path),
+                "spoken_text": spoken,
+                "english_text": transcripts.get(key, ""),
+                "has_override": override_val is not None or key in styles or key in prefix or key in suffix,
+                "style_override": styles.get(key),
+                "splice_prefix_sec": prefix.get(key, 0.0),
+                "splice_tail_from_sec": suffix.get(key, 0.0),
+                "qa_flags": flags,
                 "key": key,
                 "plugin": plugin,
                 "voice_type": vt,
@@ -2810,7 +2841,16 @@ def inspect_output_qa(
                 "suspicion_score": round(suspicion, 1),
                 "flags": flags,
                 "acoustics": acoustics,
-            })
+            }
+            if decode_audio_stats or transcribe:
+                if "decode_failed" not in flags:
+                    names = ["天际", "莫拉格", "波耶西亚", "信标", "海尔吉", "龙裔", "阿祖拉",
+                             "湮灭", "河木镇", *profiles.pronunciation_overrides.values()]
+                    da.analyse_line(dec_wav, row, recognizer, names)
+                dec_wav.unlink(missing_ok=True)
+            results.append(row)
+            if progress:
+                progress(len(results), len(fuz_entries))
 
     if backfilled_any:
         manifest.save()
