@@ -189,6 +189,7 @@ function updateTopNavActive(stepId) {
 }
 
 function showStep(id) {
+  if(id !== "step-preview" && typeof Director !== "undefined") Director.pause();
   document.querySelectorAll(".step").forEach(s => s.classList.remove("active"));
   const target = document.getElementById(id);
   if (target) target.classList.add("active");
@@ -2017,8 +2018,9 @@ socket.on("output_voices", ({ items, output_dir, message }) => {
     state.openGroups.add(state.previewItems[0].plugin);
   }
   renderPreviewSummary();
-  renderPreviewList();
   showStep("step-preview");
+  Director.load(state.previewItems);
+  if (!document.getElementById("dr-tree").hidden) renderPreviewList();
 });
 
 function renderPreviewSummary() {
@@ -2477,7 +2479,7 @@ document.getElementById("btn-export-confirm").addEventListener("click", async ()
     const res = await fetch("/api/pack_archive", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mo2_path: mo2, archive_name: customName, plugins: selectedPlugins }),
+      body: JSON.stringify({ mo2_path: mo2, archive_name: customName, plugins: selectedPlugins, approved_only: document.getElementById("approved-only").checked }),
     });
     const data = await res.json();
     if (res.ok && data.ok) {
@@ -3022,6 +3024,10 @@ socket.on("complete", (payload) => {
   state.lastComplete = payload;
   renderComplete(payload);
   showStep("step-complete");
+  if (payload.verified_keys?.length) {
+    Director.nextBatch(payload.verified_keys);
+    openPreviewWorkspace(state.config.mo2_path, state.config.csv_path);
+  }
 });
 
 socket.on("error", ({ message, recoverable }) => {

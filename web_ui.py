@@ -20,6 +20,7 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from flask_socketio import SocketIO
 
+import director_review as review
 from audio_fx import detect_leading_burst_split
 from filter_logic import BLOCKED_TEXTS, diagnose_tts_script_line, load_blocklist, should_skip_voice
 from mo2_integration.bsa_extractor import fast_list_bsa_voice_files
@@ -134,9 +135,9 @@ def _run_in_native_thread(fn, *args, **kwargs):
     try:
         import gevent
         hub = gevent.get_hub()
-        return hub.threadpool.apply(fn, args, kwargs)
-    except Exception:
+    except ImportError:
         return fn(*args, **kwargs)
+    return hub.threadpool.apply(fn, args, kwargs)
 
 
 def _engine_availability() -> dict:
@@ -574,6 +575,41 @@ def api_delete_audition_history():
     return jsonify({"ok": True, "removed": removed})
 
 
+_director_progress = {}
+
+
+@app.route("/api/director/progress")
+def director_progress():
+    return jsonify(_director_progress)
+
+
+@app.route("/api/director", methods=["POST"])
+def director_action():
+    body = request.get_json(silent=True) or {}
+    path = (body.get("mo2_path") or "").strip()
+    if not path:
+        abort(400)
+    output = Path(path) / "mods" / OUTPUT_MOD_NAME
+    if not (output/"sound"/"voice").is_dir():
+        return jsonify(ok=False, message="尚未生成语音"), 400
+    if (_active_session.get("thread") and _active_session["thread"].is_alive()) or not review.LOCK.acquire(False):
+        return jsonify(ok=False, message="已有生成或复核任务正在运行"), 409
+    _director_progress.update(done=0, total=0)
+
+    def progress(done, total):
+        _director_progress.update(done=done, total=total)
+
+    try:
+        engine = _resolve_engine() if body.get("action") == "candidate" else DEFAULT_ENGINE
+        result = _run_in_native_thread(review.perform, output, body, engine, progress)
+        return jsonify(ok=True, **result)
+    except Exception as exc:
+        logger.exception("Director failed")
+        return jsonify(ok=False, message=str(exc)), 400
+    finally:
+        review.LOCK.release()
+
+
 @app.route("/api/qa", methods=["GET"])
 def api_qa():
     mo2_path = (request.args.get("mo2_path") or "").strip()
@@ -607,7 +643,15 @@ def api_pack_archive():
     output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
     target = (PROJECT_ROOT / "Output_CN" / archive_name) if archive_name else None
     try:
-        built = _run_in_native_thread(pack_output_archive, output_dir, archive_path=target, plugins=plugins)
+        keys = None
+        if body.get("approved_only"):
+            rows = _run_in_native_thread(_collect_preview_items, Path(mo2_path), "")
+            keys = {r["key"] for r in rows["items"] if r["review"] == "approved"
+                    and r["has_lip"] and "decode_failed" not in r["flags"]}
+            if not keys:
+                return jsonify(ok=False, message="没有可发布的已通过条目"), 400
+        built = _run_in_native_thread(pack_output_archive, output_dir, archive_path=target,
+                                      plugins=plugins, allowed_keys=keys)
         return jsonify({"ok": True, "archive_path": str(built)})
     except Exception as exc:
         logger.exception("Archive packing failed")
@@ -1110,6 +1154,9 @@ def on_build_voice_list(data):
 
 @socketio.on("start_process")
 def on_start_process(data):
+    if review.LOCK.locked():
+        socketio.emit("error", {"message": "正在复核，请稍后重试", "recoverable": True})
+        return
     """Kick off generation in a background thread."""
     if _active_session.get("thread") and _active_session["thread"].is_alive():
         socketio.emit("error", {"message": "Another session is already running.", "recoverable": True})
@@ -1257,6 +1304,7 @@ def on_start_process(data):
                 session.save()
                 socketio.emit("complete", {
                     "generated": summary["generated"],
+                    "verified_keys": summary["verified_keys"],
                     "skipped_error": summary["skipped_error"],
                     "skipped_existing": skipped_existing,
                     "recovered": summary.get("recovered", 0),
@@ -1304,7 +1352,8 @@ def _collect_preview_items(mo2_path: Path, csv_path_raw: str) -> dict:
     for item in items:
         if item["original_path"]:
             register_preview_root(Path(item["original_path"]).parent)
-    return {"items": items, "output_dir": str(output_dir)}
+    register_preview_root(review.library(output_dir))
+    return {"items": review.enrich(output_dir, items), "output_dir": str(output_dir)}
 
 
 @socketio.on("load_output_voices")

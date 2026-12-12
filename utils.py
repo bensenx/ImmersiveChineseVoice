@@ -596,6 +596,9 @@ class GenerationManifest:
 
         return False
 
+    def entry(self, key):
+        return dict(self._entries.get(key, {}))
+
     def record(self, key, chinese_text, status="success", params=None):
         """Record a generation result."""
         self._entries[key] = {

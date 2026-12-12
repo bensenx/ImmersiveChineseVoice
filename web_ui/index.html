@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title data-i18n="app.title">Mandarin Born — 上古卷轴 5 中文语音工坊</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/director.css">
   <script src="/vendor/socket.io.min.js"></script>
 </head>
 <body>
@@ -668,6 +669,8 @@
             </div>
           </div>
           <div id="preview-summary" class="banner banner-subtle"></div>
+          <div id="dr-root"></div>
+          <div id="dr-tree" hidden>
 
           <div class="toolbar">
             <div class="search-box">
@@ -686,6 +689,7 @@
 
           <div class="voice-table-frame">
             <div id="preview-list" class="voice-list"></div>
+          </div>
           </div>
         </div>
       </section>
@@ -1051,6 +1055,7 @@
         <label for="export-archive-name" class="field-label" data-i18n="export.name_label">导出压缩包文件名</label>
         <input id="export-archive-name" class="text-input" type="text" value="MySkyrimChineseVoicePack.7z">
       </div>
+      <label><input type="checkbox" id="approved-only"> 仅导出复核通过的对话 / Approved dialogue only</label>
       <p id="export-modal-status" class="modal-status"></p>
       <div class="modal-actions">
         <button type="button" id="btn-export-cancel" class="btn-secondary" data-i18n="export.btn_cancel">取消</button>
@@ -1074,5 +1079,6 @@
   </div>
 
   <script src="/app.js"></script>
+  <script src="/director.js"></script>
 </body>
 </html>

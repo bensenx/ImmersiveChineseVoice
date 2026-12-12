@@ -26,6 +26,7 @@ CORE_FILES = (
     "voice_design.py",
     "voice_profiles.py",
     "director_audio.py",
+    "director_review.py",
     "voice_studio.py",
     "comparison_page.py",
     "audio_fx.py",

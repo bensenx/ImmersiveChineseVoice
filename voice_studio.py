@@ -33,6 +33,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from director_audio import publish_checked
 from audio_fx import apply_vocal_fx_preset, normalize_to_target_dbfs
 from tts_engine import DEFAULT_ENGINE
 from utils import (
@@ -317,8 +318,7 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
                 continue
             final_fuz = final_dir / f"{line.stem}.fuz"
             try:
-                process_single_file(wav_path=out_wav, output_path=final_fuz,
-                                    lip_path=lip_path, mode="fuz")
+                publish_checked(out_wav, final_fuz, lip_path, process_single_file)
             except Exception as e:                       # noqa: BLE001
                 results.append(StudioResult(line.file_name, line.text,
                                             error=f"FUZ 打包异常：{e}"))

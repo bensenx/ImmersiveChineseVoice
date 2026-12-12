@@ -1084,7 +1084,7 @@ def build_work_list(
             plugin=plugin,
             chinese_text=spoken_cn,
             english_text=en_text,
-            raw_chinese_text=raw_cn,
+            raw_chinese_text=coverage.get_chinese(stem, plugin=plugin, voice_type=voice_type) or raw_cn,
             stage_notes=stage_notes,
             kind="voice",
             splice_prefix_sec=splice_sec,
@@ -1607,6 +1607,10 @@ def run_generation(
                 save_ref_transcripts(output_mod_dir, ref_transcripts)
                 ref_transcripts_dirty = False
 
+    subtitles = da.read_json(output_mod_dir / "original_subtitles.json")
+    subtitles.update({it.key: it.raw_chinese_text for it in work_list if it.raw_chinese_text})
+    if subtitles:
+        da.save_json(output_mod_dir / "original_subtitles.json", subtitles)
     ready = {}
     delivered = []
     failed_pack = []
@@ -1869,6 +1873,9 @@ def run_generation(
         need_flush = False
         with state_lock:
             ready[item.key] = item_params
+            if item.english_text:
+                ref_transcripts[item.key] = item.english_text
+                ref_transcripts_dirty = True
             if not output_fuz_path(output_mod_dir, item).exists():
                 manifest.record(item.key, item.chinese_text, status="synthesized", params=item_params)
             unpacked_batch.append(item)
@@ -2177,6 +2184,7 @@ def regenerate_single_file(
     profile_override: VoiceProfile | None = None,
     splice_prefix_sec: float | None = None,
     splice_tail_from_sec: float | None = None,
+    take_dir: Path | None = None,
     style_override: str | None = ...,  # type: ignore[assignment]
 ) -> Path:
     """Regenerate one voice file with updated Chinese text, splice, and/or style override."""
@@ -2354,8 +2362,20 @@ def regenerate_single_file(
         )
         lip_path = out_wav.with_suffix(".lip")
         final_fuz = output_mod_dir / "sound" / "voice" / plugin / voice_type / f"{stem}.fuz"
+        if take_dir is not None:
+            final_fuz = Path(take_dir) / "voice.fuz"
         da.publish_checked(out_wav, final_fuz, lip_path, process_single_file)
 
+    manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
+    logical_text = cleaned_cn if cleaned_cn and not is_pure_action else new_text
+    params = _manifest_params(active_engine, None, prof, eff_line_style, eff_splice, eff_tail_splice)
+    if spoken_text != logical_text:
+        params["spoken_text"] = spoken_text
+    if take_dir is not None:
+        staged = GenerationManifest(manifest_path=Path(take_dir)/"unused.json")
+        staged.record(item_key, logical_text, params=params)
+        da.save_json(Path(take_dir)/"entry.json", staged.entry(item_key))
+        return final_fuz
     save_text_override(output_mod_dir, stem, new_text, plugin=plugin, voice_type=voice_type)
     if splice_prefix_sec is not None:
         save_splice_override(output_mod_dir, plugin, voice_type, stem, splice_prefix_sec)
@@ -2364,11 +2384,6 @@ def regenerate_single_file(
     if style_override is not Ellipsis:
         save_style_override(output_mod_dir, plugin, voice_type, stem, style_override)
 
-    manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
-    logical_text = cleaned_cn if cleaned_cn and not is_pure_action else new_text
-    params = _manifest_params(active_engine, None, prof, eff_line_style, eff_splice, eff_tail_splice)
-    if spoken_text != logical_text:
-        params["spoken_text"] = spoken_text
     manifest.record(item_key, logical_text, params=params)
     manifest.save()
     return final_fuz
@@ -2747,6 +2762,7 @@ def inspect_output_qa(
 
     from contextlib import ExitStack
     profiles = VoiceProfileStore.load(output_mod_dir)
+    originals = da.read_json(output_mod_dir / "original_subtitles.json")
     prefix, suffix = load_splice_overrides(output_mod_dir), load_splice_tail_overrides(output_mod_dir)
     styles = load_style_overrides(output_mod_dir)
     transcripts = load_ref_transcripts(output_mod_dir)
@@ -2820,6 +2836,7 @@ def inspect_output_qa(
             row = {
                 "source_path": str(fuz_path),
                 "spoken_text": spoken,
+                "subtitle": originals.get(key, manifest_val or cn_text),
                 "english_text": transcripts.get(key, ""),
                 "has_override": override_val is not None or key in styles or key in prefix or key in suffix,
                 "style_override": styles.get(key),
