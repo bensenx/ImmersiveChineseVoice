@@ -22,6 +22,7 @@ from flask_socketio import SocketIO
 
 from audio_fx import detect_leading_burst_split
 from filter_logic import BLOCKED_TEXTS, diagnose_tts_script_line, load_blocklist, should_skip_voice
+from mo2_integration.bsa_extractor import fast_list_bsa_voice_files
 from mo2_integration.csv_sync import sync_selections_to_csv
 from mo2_integration.mo2_config import MO2Config, MO2ConfigError
 from mo2_integration.progress_tracker import ProgressTracker
@@ -887,10 +888,36 @@ def _build_scan_payload(mo2_path: Path, csv_path_raw: str | Path | None) -> dict
     config = MO2Config.load(mo2_path)
     scans = get_scan_all_mods_cached(config)
 
-    all_loose_rels = [vf.relative_path for s in scans for vf in s.loose_voice_files]
+    # Pre-probe BSA-only mods via pure-Python binary BSA header table (<100ms for 180+ BSAs)
+    # so voiced BSAs (Inigo, Forgotten City, Alternate Start, GDO) get true counts & coverage,
+    # while 0-voice texture/mesh BSAs are filtered out of `bsa_only_mods`.
+    bsa_rels_by_mod: dict[str, list[Path]] = {}
+    bsa_unrecognized_mods: set[str] = set()
+    bsa_non_voice_skipped = 0
+    for scan in scans:
+        if not scan.has_audio and scan.has_bsa:
+            mod_bsa_rels: list[Path] = []
+            any_unrecognized = False
+            for bsa_p in scan.bsa_files:
+                fast_rels = fast_list_bsa_voice_files(bsa_p)
+                if fast_rels is None:
+                    any_unrecognized = True
+                elif fast_rels:
+                    mod_bsa_rels.extend(fast_rels)
+            if mod_bsa_rels:
+                bsa_rels_by_mod[scan.name] = mod_bsa_rels
+            elif any_unrecognized:
+                bsa_unrecognized_mods.add(scan.name)
+            else:
+                bsa_non_voice_skipped += 1
+
+    all_voice_rels = [vf.relative_path for s in scans for vf in s.loose_voice_files]
+    for rel_list in bsa_rels_by_mod.values():
+        all_voice_rels.extend(rel_list)
+
     # Step 1/2 scan only needs Chinese coverage counts; defer English backup/zip parsing until synthesis
     coverage, _combat = resolve_coverage_index(
-        config, csv_path_raw, scans, all_loose_rels, include_english_fallback=False
+        config, csv_path_raw, scans, all_voice_rels, include_english_fallback=False
     )
     existing_voiced = _count_existing_voiced_relpaths(mo2_path)
 
@@ -900,27 +927,46 @@ def _build_scan_payload(mo2_path: Path, csv_path_raw: str | Path | None) -> dict
     fx_mods = []
 
     for scan in scans:
-        cov = coverage.coverage_for([vf.relative_path for vf in scan.loose_voice_files])
-        voiced_cnt = 0
-        if existing_voiced and scan.loose_voice_files:
-            for vf in scan.loose_voice_files:
-                norm_no_ext = vf.relative_path.with_suffix("").as_posix().lower()
-                if norm_no_ext in existing_voiced:
-                    voiced_cnt += 1
-        entry = {
-            "name": scan.name,
-            "voice_count": scan.total_voice_count,
-            "bsa_count": len(scan.bsa_files),
-            "size_bytes": scan.total_size_bytes,
-            "coverage_covered": cov.covered,
-            "coverage_total": cov.total,
-            "coverage_percent": round(cov.percent, 1),
-            "voiced_count": voiced_cnt,
-        }
         if scan.has_audio:
-            loose_audio_mods.append(entry)
-        elif scan.has_bsa:
-            bsa_only_mods.append(entry)
+            rel_paths = [vf.relative_path for vf in scan.loose_voice_files]
+            cov = coverage.coverage_for(rel_paths)
+            voiced_cnt = 0
+            if existing_voiced and rel_paths:
+                for rp in rel_paths:
+                    if rp.with_suffix("").as_posix().lower() in existing_voiced:
+                        voiced_cnt += 1
+            loose_audio_mods.append({
+                "name": scan.name,
+                "voice_count": scan.total_voice_count,
+                "bsa_count": len(scan.bsa_files),
+                "size_bytes": scan.total_size_bytes,
+                "coverage_covered": cov.covered,
+                "coverage_total": cov.total,
+                "coverage_percent": round(cov.percent, 1),
+                "voiced_count": voiced_cnt,
+            })
+        elif scan.has_bsa and (scan.name in bsa_rels_by_mod or scan.name in bsa_unrecognized_mods):
+            bsa_rels = bsa_rels_by_mod.get(scan.name, [])
+            # Deduplicate across multi-BSA mods by extensionless relative path
+            dedup_rels_map = {rp.with_suffix("").as_posix().lower(): rp for rp in bsa_rels}
+            dedup_rels = list(dedup_rels_map.values())
+            cov = coverage.coverage_for(dedup_rels)
+            voiced_cnt = (
+                sum(1 for k in dedup_rels_map if k in existing_voiced)
+                if (existing_voiced and dedup_rels_map)
+                else 0
+            )
+            bsa_size = sum((bp.stat().st_size for bp in scan.bsa_files if bp.exists()), 0)
+            bsa_only_mods.append({
+                "name": scan.name,
+                "voice_count": len(dedup_rels),
+                "bsa_count": len(scan.bsa_files),
+                "size_bytes": bsa_size,
+                "coverage_covered": cov.covered,
+                "coverage_total": cov.total,
+                "coverage_percent": round(cov.percent, 1),
+                "voiced_count": voiced_cnt,
+            })
 
         if scan.has_dbvo:
             dbvo_mods.append({
@@ -947,6 +993,7 @@ def _build_scan_payload(mo2_path: Path, csv_path_raw: str | Path | None) -> dict
         "vanilla_bsas": vanilla_bsas,
         "loose_audio_mods": loose_audio_mods,
         "bsa_only_mods": bsa_only_mods,
+        "bsa_non_voice_skipped": bsa_non_voice_skipped,
         "dbvo_mods": dbvo_mods,
         "fx_mods": fx_mods,
         "esp_mode": not bool(csv_path_raw and str(csv_path_raw).strip()),

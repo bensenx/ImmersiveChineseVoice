@@ -387,10 +387,21 @@ def analyze_spatial_acoustics(wav_path: Path | str) -> dict:
 
     active_span = rms_list[first_audible: max(first_audible + 1, last_audible + 1)]
     span_sorted = sorted(active_span)
+    vp10 = span_sorted[int(len(span_sorted) * 0.10)]
     vp25 = span_sorted[int(len(span_sorted) * 0.25)]
     wet_ratio = round(vp25 / max(1.0, p90), 4)
+    floor_p10_ratio = vp10 / max(1.0, p90)
 
-    has_drone = bool(vp25 >= 1050.0 and wet_ratio >= 0.185)
+    # True continuous Oblivion/spectral ambient drone beds keep even the quietest 10%
+    # inter-word/stop-consonant frames elevated across sustained clips (>= 1.6s), whereas
+    # short/energetic dry shouts have high p25 from vowels but drop near zero at p10.
+    has_drone = bool(
+        len(active_span) >= 32
+        and vp25 >= 1050.0
+        and wet_ratio >= 0.185
+        and vp10 >= 620.0
+        and floor_p10_ratio >= 0.095
+    )
     is_wet = bool(
         tail_sec >= 0.50
         or has_drone
@@ -720,6 +731,101 @@ def splice_original_prefix(
     else:
         merged.extend(prefix)
         merged.extend(gen_samples)
+
+    return _write_pcm16_mono(Path(generated_wav), merged, target_sr)
+
+
+def _trim_quiet_edges_for_suffix_splice(
+    gen_samples: array.array,
+    suffix_samples: array.array,
+    sr: int,
+    *,
+    max_gen_tail_sec: float = 0.28,
+    max_suffix_lead_sec: float = 0.10,
+) -> tuple[array.array, array.array]:
+    """Trim excess post-reverb `apad` decay from `gen_samples` and excess pre-onset valley
+    from `suffix_samples` so trailing laughs/sobs enter on a natural ~0.35s beat instead
+    of waiting out a 2.1s convolution tail.
+    """
+    win = max(1, int(sr * 0.025))
+
+    def _frame_rms(buf: array.array) -> list[float]:
+        out: list[float] = []
+        for i in range(0, len(buf) - win + 1, win):
+            chunk = buf[i: i + win]
+            out.append(math.sqrt(sum(int(x) * int(x) for x in chunk) / win))
+        return out
+
+    gen_rms = _frame_rms(gen_samples)
+    if len(gen_rms) >= 6:
+        g_sorted = sorted(gen_rms)
+        g_p90 = g_sorted[min(len(g_sorted) - 1, int(len(g_sorted) * 0.90))]
+        if g_p90 >= 400.0:
+            active_th = max(220.0, g_p90 * 0.16)
+            last_active_frame = max((idx for idx, r in enumerate(gen_rms) if r >= active_th), default=len(gen_rms) - 1)
+            keep_end = min(len(gen_samples), (last_active_frame + 1) * win + int(max_gen_tail_sec * sr))
+            if keep_end >= int(0.25 * sr) and keep_end < len(gen_samples):
+                gen_samples = gen_samples[:keep_end]
+
+    suf_rms = _frame_rms(suffix_samples)
+    if len(suf_rms) >= 6:
+        s_sorted = sorted(suf_rms)
+        s_p90 = s_sorted[min(len(s_sorted) - 1, int(len(s_sorted) * 0.90))]
+        if s_p90 >= 400.0:
+            onset_th = max(180.0, s_p90 * 0.12)
+            first_onset_frame = next((idx for idx, r in enumerate(suf_rms) if r >= onset_th), 0)
+            trim_start = max(0, first_onset_frame * win - int(max_suffix_lead_sec * sr))
+            if 0 < trim_start < len(suffix_samples) - int(0.15 * sr):
+                suffix_samples = suffix_samples[trim_start:]
+
+    return gen_samples, suffix_samples
+
+
+def splice_original_suffix(
+    original_wav: Path,
+    generated_wav: Path,
+    tail_start_sec: float,
+    *,
+    crossfade_ms: float = 45.0,
+) -> bool:
+    """Append `tail_start_sec..end` (e.g., original trailing demonic laugh/cough/sob)
+    onto the end of `generated_wav` with automatic dead-tail tightening and an
+    equal-power cosine crossfade.
+    """
+    if tail_start_sec <= 0.05:
+        return False
+    gen_loaded = _read_pcm16_mono(Path(generated_wav))
+    if gen_loaded is None:
+        return False
+    gen_samples, target_sr = gen_loaded
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        resampled_orig = Path(tmp_str) / "orig_tail_matched.wav"
+        if not convert_audio_to_wav(original_wav, resampled_orig, temp_dir=Path(tmp_str), sample_rate=target_sr):
+            return False
+        orig_loaded = _read_pcm16_mono(resampled_orig)
+        if orig_loaded is None:
+            return False
+        orig_samples, _ = orig_loaded
+
+    start_idx = int(tail_start_sec * target_sr)
+    if start_idx <= 0 or start_idx >= len(orig_samples) - int(0.05 * target_sr):
+        return False
+    suffix = orig_samples[start_idx:]
+    gen_samples, suffix = _trim_quiet_edges_for_suffix_splice(gen_samples, suffix, target_sr)
+
+    xfade = min(int(crossfade_ms * target_sr / 1000.0), len(suffix) // 2, len(gen_samples) // 2)
+    merged = array.array("h")
+    if xfade > 0:
+        merged.extend(gen_samples[:-xfade])
+        for i in range(xfade):
+            theta = (i / xfade) * (math.pi / 2.0)
+            val = int(gen_samples[-xfade + i] * math.cos(theta) + suffix[i] * math.sin(theta))
+            merged.append(max(-32767, min(32767, val)))
+        merged.extend(suffix[xfade:])
+    else:
+        merged.extend(gen_samples)
+        merged.extend(suffix)
 
     return _write_pcm16_mono(Path(generated_wav), merged, target_sr)
 

@@ -38,9 +38,10 @@ from audio_fx import (
     remix_ambient_bed,
     restore_reference_spatial_tail,
     splice_original_prefix,
+    splice_original_suffix,
 )
 from filter_logic import extract_stage_directions, should_skip_voice
-from mo2_integration.bsa_extractor import BSAExtractor, locate_bsa_tool
+from mo2_integration.bsa_extractor import BSAExtractor, fast_list_bsa_voice_files, locate_bsa_tool
 from mo2_integration.conflict_resolver import VANILLA_PRIORITY, VoiceSource, build_winning_files
 from mo2_integration.csv_coverage import CSVCoverageIndex, build_coverage_index, _has_cjk
 from mo2_integration.esp_parser import build_esp_coverage_for_voice_files, canonical_plugin_filename
@@ -78,6 +79,7 @@ OUTPUT_MOD_NAME = "ChineseVoicePack_Auto"
 SOURCE_MAP_FILENAME = "source_map.json"
 TEXT_OVERRIDES_FILENAME = "text_overrides.json"
 SPLICE_OVERRIDES_FILENAME = "splice_overrides.json"
+SPLICE_TAIL_OVERRIDES_FILENAME = "splice_tail_overrides.json"
 STYLE_OVERRIDES_FILENAME = "style_overrides.json"
 REF_TRANSCRIPTS_FILENAME = "ref_transcripts.json"
 
@@ -104,6 +106,25 @@ def _resolve_designed_voice_entry(prof: VoiceProfile):
         if dv and Path(dv.wav_path).is_file():
             return Path(dv.wav_path), dv
     return None, None
+
+
+def _allows_auto_drone_ultimate(
+    prof: VoiceProfile,
+    effective_control: str | None,
+) -> bool:
+    """Allow ambient-drone auto-promotion from `controllable` -> `ultimate` ONLY on
+    un-styled / auto-FX profiles. Explicit persona `control` or manual `fx_preset`
+    must never be silently discarded or stalled behind CPU Whisper ASR.
+    """
+    if prof.cloning_mode == "ultimate":
+        return True
+    if not prof.spatial_match or prof.custom_ref_path:
+        return False
+    if (effective_control or "").strip():
+        return False
+    if prof.fx_preset not in ("", "none", "auto"):
+        return False
+    return True
 
 
 def _select_reference_for_line(
@@ -484,6 +505,7 @@ class WorkItem:
     stage_notes: list[str] = field(default_factory=list)
     kind: str = "voice"         # "voice" | "dbvo" | "fx"
     splice_prefix_sec: float = 0.0
+    splice_tail_from_sec: float = 0.0
     style_override: str | None = None  # None = inherit VoiceProfile.control; "" = force neutral
 
     @property
@@ -699,6 +721,29 @@ def save_splice_override(output_mod_dir: Path, plugin: str, voice_type: str, ste
     path.write_text(json.dumps(splices, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def load_splice_tail_overrides(output_mod_dir: Path) -> dict[str, float]:
+    path = Path(output_mod_dir) / SPLICE_TAIL_OVERRIDES_FILENAME
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return {k: float(v) for k, v in raw.items()}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_splice_tail_override(output_mod_dir: Path, plugin: str, voice_type: str, stem: str, tail_start_sec: float) -> None:
+    splices = load_splice_tail_overrides(output_mod_dir)
+    key = make_voice_key(plugin, voice_type, stem)
+    if tail_start_sec <= 0:
+        splices.pop(key, None)
+    else:
+        splices[key] = round(float(tail_start_sec), 3)
+    path = Path(output_mod_dir) / SPLICE_TAIL_OVERRIDES_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(splices, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def load_style_overrides(output_mod_dir: Path) -> dict[str, str]:
     path = Path(output_mod_dir) / STYLE_OVERRIDES_FILENAME
     if not path.exists():
@@ -780,6 +825,86 @@ def _transcribe_english_ref_cpu(wav_path: Path) -> str:
             return ""
 
 
+def resolve_mod_owned_voice_keys(
+    mo2_root: Path | str,
+    mod_names: list[str] | None = None,
+    bsa_mod_names: list[str] | None = None,
+) -> set[str]:
+    """Resolve canonical `plugin/voicetype/stem` keys belonging to the given loose and/or BSA mods.
+
+    Enables surgical `--mods` / `--bsa-mods` filtering in `qa`, `repair-lips`,
+    `export-showcase`, and `pack` even when multiple mods share `skyrim.esm`!
+    """
+    keys: set[str] = set()
+    mods_dir = Path(mo2_root) / "mods"
+    extractor: BSAExtractor | None = None
+
+    for mname in (mod_names or []):
+        mdir = mods_dir / mname
+        if not mdir.is_dir():
+            continue
+        mscan = scan_mod_folder(mdir)
+        for vf in mscan.loose_voice_files:
+            plg, vt = _parse_voice_path(vf.relative_path)
+            if plg and vt:
+                keys.add(make_voice_key(plg, vt, vf.relative_path.stem))
+
+    for mname in (bsa_mod_names or []):
+        mdir = mods_dir / mname
+        if not mdir.is_dir():
+            continue
+        mscan = scan_mod_folder(mdir)
+        for bsa_p in mscan.bsa_files:
+            rels = fast_list_bsa_voice_files(bsa_p)
+            if rels is None:
+                if extractor is None:
+                    extractor = _build_bsa_extractor()
+                rels = extractor.list_voice_files(bsa_p)
+            for rp in rels:
+                plg, vt = _parse_voice_path(rp)
+                if plg and vt:
+                    keys.add(make_voice_key(plg, vt, rp.stem))
+
+    return keys
+
+
+def normalize_voicetype_filters(voice_types: list[str] | None) -> tuple[set[str], set[str]]:
+    """Parse `--voice-types` entries into `(bare_vt_set, plugin_slash_vt_set)` (all lowercase)."""
+    bare: set[str] = set()
+    scoped: set[str] = set()
+    for raw in (voice_types or []):
+        val = (raw or "").strip().lower().replace("\\", "/")
+        if not val:
+            continue
+        if "/" in val:
+            scoped.add(val)
+        else:
+            bare.add(val)
+    return bare, scoped
+
+
+def matches_voice_entry_filter(
+    plugin: str,
+    vt: str,
+    key: str,
+    *,
+    plugin_filter: set[str] | None = None,
+    vt_bare_filter: set[str] | None = None,
+    vt_scoped_filter: set[str] | None = None,
+    allowed_keys: set[str] | None = None,
+) -> bool:
+    if plugin_filter and plugin.lower() not in plugin_filter:
+        return False
+    if vt_bare_filter or vt_scoped_filter:
+        vt_l = vt.lower()
+        scoped_l = f"{plugin.lower()}/{vt_l}"
+        if vt_l not in (vt_bare_filter or ()) and scoped_l not in (vt_scoped_filter or ()):
+            return False
+    if allowed_keys is not None and key.lower() not in allowed_keys:
+        return False
+    return True
+
+
 def build_work_list(
     mo2_root: Path,
     csv_path: Path | str | None,
@@ -791,6 +916,7 @@ def build_work_list(
     *,
     selected_dbvo_mod_names: list[str] | None = None,
     selected_fx_mod_names: list[str] | None = None,
+    prefer_load_order_winners: bool = True,
 ) -> list[WorkItem]:
     """Build the unified list of voice, DBVO, and FX items to generate."""
     config = MO2Config.load(Path(mo2_root))
@@ -826,6 +952,38 @@ def build_work_list(
         config, selected_vanilla_bsas, selected_bsa_mod_names, mod_priority,
     ))
 
+    # Automatically upgrade any selected file that is overridden by a higher-priority
+    # active MO2 voice replacer (e.g. `MBVUP - House of Horrors` overriding `House of Horrors`,
+    # or `ASLAL Voice Pack` overriding `Alternate Start.bsa`), excluding our own output mod!
+    if prefer_load_order_winners and sources:
+        target_canon_paths = {
+            src.relative_path.with_suffix("").as_posix().lower()
+            for src in sources
+        }
+        upgraded_candidates = 0
+        for scan in all_scans:
+            if scan.name in selected_set or scan.name.lower() == OUTPUT_MOD_NAME.lower():
+                continue
+            if not scan.loose_voice_files:
+                continue
+            prio = mod_priority.get(scan.name, VANILLA_PRIORITY - 1)
+            for vf in scan.loose_voice_files:
+                ck = vf.relative_path.with_suffix("").as_posix().lower()
+                if ck in target_canon_paths:
+                    sources.append(VoiceSource(
+                        relative_path=vf.relative_path,
+                        source_mod=scan.name,
+                        priority=prio,
+                        absolute_path=vf.absolute_path,
+                        from_bsa=False,
+                    ))
+                    upgraded_candidates += 1
+        if upgraded_candidates:
+            logger.info(
+                "Load-order override check added %d higher-priority active replacer candidate(s).",
+                upgraded_candidates,
+            )
+
     winners, _conflicts = build_winning_files(sources)
 
     coverage, esp_combat_keys = resolve_coverage_index(
@@ -838,14 +996,37 @@ def build_work_list(
     output_dir_for_overrides = Path(mo2_root) / "mods" / OUTPUT_MOD_NAME
     text_overrides = load_text_overrides(output_dir_for_overrides)
     splice_overrides = load_splice_overrides(output_dir_for_overrides)
+    splice_tail_overrides = load_splice_tail_overrides(output_dir_for_overrides)
     style_overrides = load_style_overrides(output_dir_for_overrides)
+
+    # Unify display casing for `plugin` and `voice_type` across BSA (all-lowercase) + Loose
+    # (Mixed/TitleCase) merges so VoiceBank, Runalip folders, and Speaker cards never split!
+    canon_plugin_case: dict[str, str] = {}
+    canon_vt_case: dict[tuple[str, str], str] = {}
+    for s in all_scans:
+        for pf in s.plugin_files:
+            pl_low = pf.name.lower()
+            if pl_low not in canon_plugin_case or canon_plugin_case[pl_low].islower():
+                canon_plugin_case[pl_low] = pf.name
+    for w in winners:
+        pl, vt = _parse_voice_path(w.relative_path)
+        if pl:
+            pl_low = pl.lower()
+            if pl_low not in canon_plugin_case or (canon_plugin_case[pl_low].islower() and not pl.islower()):
+                canon_plugin_case[pl_low] = pl
+        if pl and vt:
+            vt_key = (pl.lower(), vt.lower())
+            if vt_key not in canon_vt_case or (canon_vt_case[vt_key].islower() and not vt.islower()):
+                canon_vt_case[vt_key] = vt
 
     items: list[WorkItem] = []
 
     # 1. Standard Skyrim NPC Voice items
     for w in winners:
         stem = w.relative_path.stem
-        plugin, voice_type = _parse_voice_path(w.relative_path)
+        raw_plugin, raw_vt = _parse_voice_path(w.relative_path)
+        plugin = canon_plugin_case.get(raw_plugin.lower(), raw_plugin)
+        voice_type = canon_vt_case.get((raw_plugin.lower(), raw_vt.lower()), raw_vt)
         item_key = make_voice_key(plugin, voice_type, stem)
 
         raw_cn = (
@@ -889,6 +1070,7 @@ def build_work_list(
         # Never feed bracketed stage directions (e.g. "(轻笑)" or "*咳嗽*") into TTS!
         spoken_cn = cleaned_cn if (cleaned_cn and not is_pure_action) else raw_cn
         splice_sec = float(splice_overrides.get(item_key, 0.0))
+        splice_tail_sec = float(splice_tail_overrides.get(item_key, 0.0))
         line_style = style_overrides.get(item_key)
 
         items.append(WorkItem(
@@ -904,6 +1086,7 @@ def build_work_list(
             stage_notes=stage_notes,
             kind="voice",
             splice_prefix_sec=splice_sec,
+            splice_tail_from_sec=splice_tail_sec,
             style_override=line_style,
         ))
 
@@ -1014,6 +1197,8 @@ def _manifest_params(
     perf: dict | None = None,
     profile: VoiceProfile | None = None,
     style_override: str | None = None,
+    splice_prefix_sec: float = 0.0,
+    splice_tail_from_sec: float = 0.0,
 ) -> dict:
     flags = resolve_perf(perf)
     effective_engine = (profile.engine if (profile and profile.engine) else engine_name)
@@ -1023,6 +1208,10 @@ def _manifest_params(
         params.update(profile.manifest_signature())
     if style_override is not None:
         params["line_style"] = style_override
+    if splice_prefix_sec > 0.05:
+        params["splice_prefix_sec"] = round(float(splice_prefix_sec), 3)
+    if splice_tail_from_sec > 0.05:
+        params["splice_tail_from_sec"] = round(float(splice_tail_from_sec), 3)
     return params
 
 
@@ -1063,7 +1252,10 @@ def filter_completed(
     todo: list[WorkItem] = []
     for item in work_list:
         profile = profile_store.resolve(item.plugin, item.voice_type)
-        params = _manifest_params(engine_name, perf, profile, item.style_override)
+        params = _manifest_params(
+            engine_name, perf, profile, item.style_override,
+            item.splice_prefix_sec, item.splice_tail_from_sec,
+        )
         key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
         if manifest.should_generate(
             key,
@@ -1418,7 +1610,13 @@ def run_generation(
     recovered = _recover_orphan_wavs(work_list, voice_wav_root, output_mod_dir)
     for item in recovered:
         prof = profile_store.resolve(item.plugin, item.voice_type)
-        mark_done(item, _manifest_params(engine_name, perf, prof, item.style_override))
+        mark_done(
+            item,
+            _manifest_params(
+                engine_name, perf, prof, item.style_override,
+                item.splice_prefix_sec, item.splice_tail_from_sec,
+            ),
+        )
     if recovered:
         flush()
 
@@ -1430,7 +1628,10 @@ def run_generation(
     for item in work_list:
         speaker_sources.setdefault((item.plugin.lower(), item.voice_type.lower()), []).append(item.source_path)
         prof = profile_store.resolve(item.plugin, item.voice_type)
-        params = _manifest_params(engine_name, perf, prof, item.style_override)
+        params = _manifest_params(
+            engine_name, perf, prof, item.style_override,
+            item.splice_prefix_sec, item.splice_tail_from_sec,
+        )
         key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
         if not manifest.should_generate(
             key, item.chinese_text, output_fuz_path(output_mod_dir, item), params=params
@@ -1550,21 +1751,25 @@ def run_generation(
             else analyze_spatial_acoustics(ref_wav)
         )
 
+        default_ctrl = prof.control or (designed_meta.recommended_control if designed_meta else "")
+        effective_control = (
+            item.style_override if item.style_override is not None else default_ctrl
+        )
+        allow_auto_ult = (
+            not using_designed
+            and active_engine_name == "voxcpm"
+            and ref_spatial.get("has_ambient_drone")
+            and _allows_auto_drone_ultimate(prof, effective_control)
+        )
         effective_ref_text = (
             None
             if using_designed
             else (item.english_text or ref_transcripts.get(item.key) or None)
         )
-        # If reference carries a continuous Oblivion/spectral ambient drone (e.g. Azura / Potema),
+        # If reference carries a continuous Oblivion/spectral ambient drone on an un-styled profile,
         # try CPU Whisper fallback if transcript wasn't pre-extracted so VoxCPM2 Ultimate can
         # natively preserve the exact non-speech ambient drone + actress chorus!
-        if (
-            not using_designed
-            and ref_spatial.get("has_ambient_drone")
-            and active_engine_name == "voxcpm"
-            and not effective_ref_text
-            and prof.spatial_match
-        ):
+        if allow_auto_ult and not effective_ref_text:
             auto_drone_en = _transcribe_english_ref_cpu(ref_wav)
             if auto_drone_en:
                 effective_ref_text = auto_drone_en
@@ -1572,20 +1777,9 @@ def run_generation(
                     ref_transcripts[item.key] = auto_drone_en
                     ref_transcripts_dirty = True
 
-        default_ctrl = prof.control or (designed_meta.recommended_control if designed_meta else "")
-        effective_control = (
-            item.style_override if item.style_override is not None else default_ctrl
-        )
         effective_cloning_mode = "controllable" if using_designed else prof.cloning_mode
         eff_timbre_ref = timbre_ref
-        if (
-            not using_designed
-            and prof.spatial_match
-            and ref_spatial.get("has_ambient_drone")
-            and active_engine_name == "voxcpm"
-            and effective_ref_text
-            and not prof.custom_ref_path
-        ):
+        if allow_auto_ult and effective_ref_text:
             effective_cloning_mode = "ultimate"
             eff_timbre_ref = ref_wav
 
@@ -1652,6 +1846,8 @@ def run_generation(
 
         if item.splice_prefix_sec > 0.05:
             splice_original_prefix(ref_wav, out_wav, item.splice_prefix_sec)
+        if item.splice_tail_from_sec > 0.05:
+            splice_original_suffix(ref_wav, out_wav, item.splice_tail_from_sec)
 
         batch_to_pack: list[WorkItem] | None = None
         need_flush = False
@@ -1957,6 +2153,7 @@ def regenerate_single_file(
     engine_name: str = DEFAULT_ENGINE,
     profile_override: VoiceProfile | None = None,
     splice_prefix_sec: float | None = None,
+    splice_tail_from_sec: float | None = None,
     style_override: str | None = ...,  # type: ignore[assignment]
 ) -> Path:
     """Regenerate one voice file with updated Chinese text, splice, and/or style override."""
@@ -2033,6 +2230,12 @@ def regenerate_single_file(
             else analyze_spatial_acoustics(ref_wav)
         )
 
+        allow_regen_ult = (
+            not using_designed
+            and active_engine == "voxcpm"
+            and ref_spatial.get("has_ambient_drone")
+            and _allows_auto_drone_ultimate(prof, effective_control)
+        )
         eff_ref_text: str | None = (
             None
             if using_designed
@@ -2042,21 +2245,12 @@ def regenerate_single_file(
                 voice_type,
                 stem,
                 ref_wav,
-                allow_whisper_fallback=bool(
-                    prof.cloning_mode == "ultimate" or ref_spatial.get("has_ambient_drone")
-                ),
+                allow_whisper_fallback=bool(prof.cloning_mode == "ultimate" or allow_regen_ult),
             )
         )
         eff_cloning_mode = "controllable" if using_designed else prof.cloning_mode
         eff_timbre_ref = timbre_ref
-        if (
-            not using_designed
-            and prof.spatial_match
-            and ref_spatial.get("has_ambient_drone")
-            and active_engine == "voxcpm"
-            and eff_ref_text
-            and not prof.custom_ref_path
-        ):
+        if allow_regen_ult and eff_ref_text:
             eff_cloning_mode = "ultimate"
             eff_timbre_ref = ref_wav
 
@@ -2115,6 +2309,15 @@ def regenerate_single_file(
         if eff_splice > 0.05:
             splice_original_prefix(ref_wav, out_wav, eff_splice)
 
+        tail_splices = load_splice_tail_overrides(output_mod_dir)
+        eff_tail_splice = (
+            splice_tail_from_sec
+            if splice_tail_from_sec is not None
+            else tail_splices.get(make_voice_key(plugin, voice_type, stem), 0.0)
+        )
+        if eff_tail_splice > 0.05:
+            splice_original_suffix(ref_wav, out_wav, eff_tail_splice)
+
         csv_rows = [{
             "State": "",
             "Plugin": safe_plugin,
@@ -2149,6 +2352,8 @@ def regenerate_single_file(
     save_text_override(output_mod_dir, stem, new_text, plugin=plugin, voice_type=voice_type)
     if splice_prefix_sec is not None:
         save_splice_override(output_mod_dir, plugin, voice_type, stem, splice_prefix_sec)
+    if splice_tail_from_sec is not None:
+        save_splice_tail_override(output_mod_dir, plugin, voice_type, stem, splice_tail_from_sec)
     if style_override is not Ellipsis:
         save_style_override(output_mod_dir, plugin, voice_type, stem, style_override)
 
@@ -2156,7 +2361,7 @@ def regenerate_single_file(
     manifest.record(
         GenerationManifest.make_key(plugin, voice_type, stem),
         spoken_text,
-        params=_manifest_params(active_engine, None, prof, eff_line_style),
+        params=_manifest_params(active_engine, None, prof, eff_line_style, eff_splice, eff_tail_splice),
     )
     manifest.save()
     return final_fuz
@@ -2363,6 +2568,12 @@ def audition_voice_profile(
         else analyze_spatial_acoustics(orig_wav)
     )
 
+    allow_aud_ult = (
+        not using_designed
+        and active_engine == "voxcpm"
+        and ref_spatial.get("has_ambient_drone")
+        and _allows_auto_drone_ultimate(profile, eff_aud_ctrl)
+    )
     aud_ref_text: str | None = (
         None
         if using_designed
@@ -2372,21 +2583,12 @@ def audition_voice_profile(
             voice_type,
             source_path.stem,
             orig_wav,
-            allow_whisper_fallback=bool(
-                profile.cloning_mode == "ultimate" or ref_spatial.get("has_ambient_drone")
-            ),
+            allow_whisper_fallback=bool(profile.cloning_mode == "ultimate" or allow_aud_ult),
         )
     )
     eff_cloning_mode = "controllable" if using_designed else profile.cloning_mode
     eff_timbre_ref = timbre_ref
-    if (
-        not using_designed
-        and profile.spatial_match
-        and ref_spatial.get("has_ambient_drone")
-        and active_engine == "voxcpm"
-        and aud_ref_text
-        and not profile.custom_ref_path
-    ):
+    if allow_aud_ult and aud_ref_text:
         eff_cloning_mode = "ultimate"
         eff_timbre_ref = orig_wav
 
@@ -2475,6 +2677,9 @@ def inspect_output_qa(
     csv_path: Path | str | None = None,
     decode_audio_stats: bool = False,
     limit: int = 200,
+    plugins: list[str] | None = None,
+    voice_types: list[str] | None = None,
+    allowed_keys: set[str] | None = None,
 ) -> list[dict]:
     """Scan generated `.fuz` files and compute fast QA suspicion scores so human
     users and Antigravity can focus immediately on the worst 1-3% outliers.
@@ -2483,6 +2688,10 @@ def inspect_output_qa(
     voice_root = output_mod_dir / "sound" / "voice"
     if not voice_root.exists():
         return []
+
+    plugin_filter = {p.strip().lower() for p in plugins if p and p.strip()} if plugins else None
+    vt_bare, vt_scoped = normalize_voicetype_filters(voice_types)
+    norm_keys = {k.lower() for k in allowed_keys} if allowed_keys is not None else None
 
     source_map = load_source_map(output_mod_dir)
     text_overrides = load_text_overrides(output_mod_dir)
@@ -2497,6 +2706,14 @@ def inspect_output_qa(
         plugin, vt = rel.parts[0], rel.parts[1]
         stem = fuz_path.stem
         key = make_voice_key(plugin, vt, stem)
+        if not matches_voice_entry_filter(
+            plugin, vt, key,
+            plugin_filter=plugin_filter,
+            vt_bare_filter=vt_bare,
+            vt_scoped_filter=vt_scoped,
+            allowed_keys=norm_keys,
+        ):
+            continue
         fuz_entries.append((fuz_path, rel, plugin, vt, stem, key))
         if (
             coverage is None
@@ -2607,6 +2824,9 @@ def repair_missing_fuz_lips(
     *,
     mo2_path: Path | str | None = None,
     csv_path: Path | str | None = None,
+    plugins: list[str] | None = None,
+    voice_types: list[str] | None = None,
+    allowed_keys: set[str] | None = None,
 ) -> dict:
     """Losslessly generate and mux missing FaceFX `.lip` mouth-movement data into
     existing `.fuz` files (`lip_bytes == 0`) WITHOUT re-running TTS or re-encoding XWMA.
@@ -2620,6 +2840,10 @@ def repair_missing_fuz_lips(
     if not voice_root.is_dir():
         return {"ok": True, "scanned": 0, "missing_before": 0, "repaired": 0, "still_missing": 0}
 
+    plugin_filter = {p.strip().lower() for p in plugins if p and p.strip()} if plugins else None
+    vt_bare, vt_scoped = normalize_voicetype_filters(voice_types)
+    norm_keys = {k.lower() for k in allowed_keys} if allowed_keys is not None else None
+
     text_overrides = load_text_overrides(output_mod_dir)
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
     profile_store = VoiceProfileStore.load(output_mod_dir)
@@ -2631,12 +2855,20 @@ def repair_missing_fuz_lips(
         rel = fuz_path.relative_to(voice_root)
         if len(rel.parts) < 3:
             continue
+        plugin, vt, stem = rel.parts[0], rel.parts[1], fuz_path.stem
+        key = make_voice_key(plugin, vt, stem)
+        if not matches_voice_entry_filter(
+            plugin, vt, key,
+            plugin_filter=plugin_filter,
+            vt_bare_filter=vt_bare,
+            vt_scoped_filter=vt_scoped,
+            allowed_keys=norm_keys,
+        ):
+            continue
         scanned += 1
         hdr = inspect_fuz_header(fuz_path)
         if not hdr["valid_fuz"] or hdr["has_lip"]:
             continue
-        plugin, vt, stem = rel.parts[0], rel.parts[1], fuz_path.stem
-        key = make_voice_key(plugin, vt, stem)
         missing_entries.append((fuz_path, rel, plugin, vt, stem, key))
         if _lookup_3tuple_or_stem(text_overrides, plugin, vt, stem) is None and not manifest.get_text(key):
             needs_cov = True
@@ -2737,6 +2969,8 @@ def pack_output_archive(
     archive_path: Path | None = None,
     *,
     plugins: list[str] | None = None,
+    voice_types: list[str] | None = None,
+    allowed_keys: set[str] | None = None,
 ) -> Path:
     """Package generated voice files from `output_mod_dir` into a `.7z` or `.zip` release."""
     output_mod_dir = Path(output_mod_dir)
@@ -2749,22 +2983,45 @@ def pack_output_archive(
     archive_path = Path(archive_path)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
 
+    plugin_filter = {p.strip().lower() for p in plugins if p and p.strip()} if plugins else None
+    vt_bare, vt_scoped = normalize_voicetype_filters(voice_types)
+    norm_keys = {k.lower() for k in allowed_keys} if allowed_keys is not None else None
+    has_subfilter = bool(vt_bare or vt_scoped or norm_keys is not None)
+
     with tempfile.TemporaryDirectory() as stage_str:
         stage = Path(stage_str)
-        plugin_filter = {p.lower() for p in plugins} if plugins else None
 
         voice_src = output_mod_dir / "sound" / "voice"
         if voice_src.is_dir():
-            for pdir in voice_src.iterdir():
-                if not pdir.is_dir():
-                    continue
-                if plugin_filter and pdir.name.lower() not in plugin_filter:
-                    continue
-                shutil.copytree(pdir, stage / "sound" / "voice" / pdir.name, dirs_exist_ok=True)
+            if not has_subfilter:
+                for pdir in voice_src.iterdir():
+                    if not pdir.is_dir():
+                        continue
+                    if plugin_filter and pdir.name.lower() not in plugin_filter:
+                        continue
+                    shutil.copytree(pdir, stage / "sound" / "voice" / pdir.name, dirs_exist_ok=True)
+            else:
+                for fuz_p in voice_src.rglob("*.fuz"):
+                    rel = fuz_p.relative_to(voice_src)
+                    if len(rel.parts) < 3:
+                        continue
+                    plg, vt = rel.parts[0], rel.parts[1]
+                    key = make_voice_key(plg, vt, fuz_p.stem)
+                    if not matches_voice_entry_filter(
+                        plg, vt, key,
+                        plugin_filter=plugin_filter,
+                        vt_bare_filter=vt_bare,
+                        vt_scoped_filter=vt_scoped,
+                        allowed_keys=norm_keys,
+                    ):
+                        continue
+                    dst = stage / "sound" / "voice" / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fuz_p, dst)
 
         for extra_sub in (("Sound", "DBVO"), ("sound", "fx")):
             extra_src = output_mod_dir.joinpath(*extra_sub)
-            if extra_src.is_dir() and not plugin_filter:
+            if extra_src.is_dir() and not plugin_filter and not has_subfilter:
                 shutil.copytree(extra_src, stage.joinpath(*extra_sub), dirs_exist_ok=True)
 
         compress_folder(stage, str(archive_path))

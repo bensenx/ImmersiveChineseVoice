@@ -36,23 +36,27 @@ def build_winning_files(
     Winners: list of VoiceSource, one per unique relative_path.
     Conflicts: list of ConflictReport for paths with multiple sources.
     """
-    # Group by relative_path
-    by_path: dict[Path, list[VoiceSource]] = {}
+    # Group by canonical case-insensitive extensionless voice path
+    # (`sound/voice/<plugin>/<voicetype>/<stem>`) so `.wav` / `.xwm` / `.fuz`
+    # overrides and mixed-case plugin folders resolve cleanly to a single winner.
+    by_path: dict[str, list[VoiceSource]] = {}
     for src in sources:
-        by_path.setdefault(src.relative_path, []).append(src)
+        canon_key = src.relative_path.with_suffix("").as_posix().lower()
+        by_path.setdefault(canon_key, []).append(src)
 
     winners: list[VoiceSource] = []
     conflicts: list[ConflictReport] = []
 
-    for rel_path, group in by_path.items():
-        # Sort by priority ascending — priority 0 is highest
-        group_sorted = sorted(group, key=lambda s: s.priority)
+    for _canon_key, group in by_path.items():
+        # Sort by priority ascending (priority 0 is highest); within the same mod
+        # priority, loose files (`from_bsa=False`) beat BSA files (`from_bsa=True`).
+        group_sorted = sorted(group, key=lambda s: (s.priority, s.from_bsa))
         winner = group_sorted[0]
         winners.append(winner)
         if len(group_sorted) > 1:
             losers = [s.source_mod for s in group_sorted[1:]]
             conflicts.append(ConflictReport(
-                relative_path=rel_path,
+                relative_path=winner.relative_path,
                 winner_mod=winner.source_mod,
                 loser_mods=losers,
             ))

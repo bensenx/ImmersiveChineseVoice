@@ -68,6 +68,7 @@ _ENGLISH_TOKEN_RE = re.compile(r"[A-Za-z]{3,}")
 _MALFORMED_ELLIPSIS_RE = re.compile(r"。{2,}|\.{2,}")
 _CJK_APOSTROPHE_RE = re.compile(r"(?<=[\u4e00-\u9fff])['’`]+(?=[\u4e00-\u9fff])")
 _CJK_PUNCT_SPACE_RE = re.compile(r"(?<=[，。！？、：；……])\s+(?=[\u4e00-\u9fff])")
+_CJK_INNER_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])")
 
 
 def normalize_tts_text(text: str) -> str:
@@ -79,8 +80,9 @@ def normalize_tts_text(text: str) -> str:
     out = re.sub(r"…{3,}", "……", out)
     # Remove stray ASCII/curly apostrophes embedded inside transliterated lore words (e.g. 吐'目 -> 吐目)
     out = _CJK_APOSTROPHE_RE.sub("", out)
-    # Tighten stray spaces after Chinese punctuation that cause unnatural TTS pauses
+    # Tighten stray spaces after Chinese punctuation or left by mid-sentence stage tags (*咳嗽*)
     out = _CJK_PUNCT_SPACE_RE.sub("", out)
+    out = _CJK_INNER_SPACE_RE.sub("", out)
     out = re.sub(r"\s+", " ", out).strip()
     return out
 

@@ -27,8 +27,11 @@ from mo2_pipeline import (
     _lookup_3tuple_or_stem,
     load_source_map,
     load_splice_overrides,
+    load_splice_tail_overrides,
     load_style_overrides,
     load_text_overrides,
+    matches_voice_entry_filter,
+    normalize_voicetype_filters,
     resolve_output_voices_coverage,
     resolve_source_path,
 )
@@ -48,6 +51,8 @@ def export_comparison_html(
     output_dir: Path | str | None = None,
     *,
     plugins: list[str] | None = None,
+    voice_types: list[str] | None = None,
+    allowed_keys: set[str] | None = None,
     csv_path: Path | str | None = None,
     title: str = "",
     subtitle: str = "",
@@ -92,6 +97,8 @@ def export_comparison_html(
     audio_en_dir.mkdir(parents=True, exist_ok=True)
 
     plugin_filter = {p.strip().lower() for p in plugins if p and p.strip()} if plugins else None
+    vt_bare, vt_scoped = normalize_voicetype_filters(voice_types)
+    norm_keys = {k.lower() for k in allowed_keys} if allowed_keys is not None else None
     notes_map = {(k.lower()): v for k, v in (director_notes or {}).items()}
     alt_map = {(k.lower()): v for k, v in (alternate_takes or {}).items()}
 
@@ -99,6 +106,7 @@ def export_comparison_html(
     text_overrides = load_text_overrides(out_mod) if out_mod.is_dir() else {}
     style_overrides = load_style_overrides(out_mod) if out_mod.is_dir() else {}
     splice_overrides = load_splice_overrides(out_mod) if out_mod.is_dir() else {}
+    splice_tail_overrides = load_splice_tail_overrides(out_mod) if out_mod.is_dir() else {}
     profile_store = VoiceProfileStore.load(out_mod) if out_mod.is_dir() else VoiceProfileStore(out_mod / "voice_profiles.json")
     design_store = DesignedVoiceStore.load()
     manifest = GenerationManifest(manifest_path=out_mod / "generation_manifest.json")
@@ -110,9 +118,15 @@ def export_comparison_html(
             if len(rel.parts) < 3:
                 continue
             plugin, vt, stem = rel.parts[0], rel.parts[1], fuz_path.stem
-            if plugin_filter and plugin.lower() not in plugin_filter:
-                continue
             key = make_voice_key(plugin, vt, stem)
+            if not matches_voice_entry_filter(
+                plugin, vt, key,
+                plugin_filter=plugin_filter,
+                vt_bare_filter=vt_bare,
+                vt_scoped_filter=vt_scoped,
+                allowed_keys=norm_keys,
+            ):
+                continue
             fuz_entries.append((fuz_path, rel, plugin, vt, stem, key))
             if limit > 0 and len(fuz_entries) >= limit:
                 break
@@ -176,6 +190,7 @@ def export_comparison_html(
 
         line_style = style_overrides.get(key) or ""
         splice_sec = float(splice_overrides.get(key) or 0.0)
+        splice_tail_sec = float(splice_tail_overrides.get(key) or 0.0)
         note = notes_map.get(key.lower()) or notes_map.get(stem.lower()) or ""
 
         eff_fx = prof.fx_preset if prof.fx_preset not in ("", "none") else ("auto_spatial_reverb" if auto_wet else "")
@@ -184,13 +199,14 @@ def export_comparison_html(
             mode == "designed"
             or eff_fx
             or splice_sec > 0.05
+            or splice_tail_sec > 0.05
             or line_style
             or override_cn is not None
             or alt_rel_url
             or note
         )
 
-        spk_id = f"{plugin}/{vt}"
+        spk_id = f"{plugin.lower()}/{vt.lower()}"
         if spk_id not in speakers_meta:
             speakers_meta[spk_id] = {
                 "id": spk_id,
@@ -217,6 +233,7 @@ def export_comparison_html(
             "engine": prof.engine or "voxcpm",
             "fx": eff_fx,
             "splice_sec": round(splice_sec, 2) if splice_sec > 0.05 else 0.0,
+            "splice_tail_sec": round(splice_tail_sec, 2) if splice_tail_sec > 0.05 else 0.0,
             "style_override": line_style,
             "polished_script": override_cn is not None,
             "note": note,
@@ -265,7 +282,7 @@ def export_comparison_html(
         plugin = ext.get("plugin") or "VoiceDesign_Studio.esp"
         vt = ext.get("voice_type") or "DesignedCharacter"
         mode = ext.get("mode") or "designed"
-        spk_id = f"{plugin}/{vt}"
+        spk_id = f"{plugin.lower()}/{vt.lower()}"
         if spk_id not in speakers_meta:
             speakers_meta[spk_id] = {
                 "id": spk_id,
@@ -720,6 +737,7 @@ def _render_showcase_html(payload: dict) -> str:
           <p class="sub" id="page-sub"></p>
         </div>
         <div class="utility-row">
+          <button type="button" class="btn btn-primary" id="btn-ab-cinema" title="先播英文原声、再播中文配音并自动滚屏，适合 OBS 录屏制作 B站/抖音 对比视频">🎬 视频录制连播 (原声→中配)</button>
           <button type="button" class="btn btn-emerald" id="btn-autoplay">▶ 连续试听中文配音</button>
           <button type="button" class="btn" id="btn-boost" title="通过 WebAudio 实时放大轻柔台词/气声细节 (+8 dB)">🔊 轻音细节放大: 关</button>
           <button type="button" class="btn" id="btn-theme" title="切换浅色 / 深色控制台">☀ 主题</button>
@@ -767,6 +785,8 @@ const state = {{
   speaker: "",
   query: "",
   autoPlay: false,
+  abCinema: false,
+  abTimer: null,
   boost: false,
   activeIdx: 0,
   flagged: new Map(),
@@ -859,7 +879,7 @@ function filteredItems() {{
     if (state.mode === "cloned" && it.mode !== "cloned") return false;
     if (state.mode === "flagged" && !state.flagged.has(it.key)) return false;
     if (state.plugin && it.plugin !== state.plugin) return false;
-    if (state.speaker && `${{it.plugin}}/${{it.voice_type}}` !== state.speaker) return false;
+    if (state.speaker && `${{it.plugin.toLowerCase()}}/${{it.voice_type.toLowerCase()}}` !== state.speaker) return false;
     if (!q) return true;
     return (
       (it.chinese_text || "").toLowerCase().includes(q) ||
@@ -890,7 +910,9 @@ function renderList() {{
     const modeTag = it.mode === "designed"
       ? `<span class="tag tag-design">🎨 ${{esc(it.mode_label)}}</span>`
       : `<span class="tag tag-clone">🎙 ${{esc(it.mode_label)}}</span>`;
-    const spliceTag = it.splice_sec > 0 ? `<span class="tag tag-emerald">✂ 原声气口拼接 ${{it.splice_sec}}s</span>` : "";
+    const spliceTag = (it.splice_sec > 0 || it.splice_tail_sec > 0)
+      ? `<span class="tag tag-emerald">✂ 原声气口拼接 ${{it.splice_sec > 0 ? ("头" + it.splice_sec + "s") : ""}}${{(it.splice_sec > 0 && it.splice_tail_sec > 0) ? "+" : ""}}${{it.splice_tail_sec > 0 ? ("尾@" + it.splice_tail_sec + "s") : ""}}</span>`
+      : "";
     const styleTag = it.style_override ? `<span class="tag tag-amber" title="${{esc(it.style_override)}}">🎭 场景情绪导戏</span>` : "";
     const fxTag = it.fx ? `<span class="tag tag-clone">🔊 ${{esc(it.fx)}}</span>` : "";
 
@@ -911,7 +933,7 @@ function renderList() {{
     const enRow = it.en_url ? `
       <div class="track-row">
         <span class="track-label">英文原声</span>
-        <audio controls preload="none" src="${{it.en_url}}" data-role="en"></audio>
+        <audio controls preload="none" src="${{it.en_url}}" data-role="en" data-idx="${{idx}}"></audio>
         <span class="track-metrics">${{esc(enMetrics)}}</span>
       </div>` : "";
 
@@ -956,8 +978,31 @@ function renderList() {{
       stopOtherAudios(a);
       if (a.dataset.idx !== undefined) state.activeIdx = Number(a.dataset.idx);
     }});
+    if (a.dataset.role === "en") {{
+      a.addEventListener("ended", () => {{
+        if (!state.abCinema) return;
+        const curIdx = Number(a.dataset.idx);
+        const cnAudio = box.querySelector(`audio[data-role="cn"][data-idx="${{curIdx}}"]`);
+        if (cnAudio) {{
+          clearTimeout(state.abTimer);
+          state.abTimer = setTimeout(() => {{
+            if (state.abCinema) cnAudio.play().catch(() => {{}});
+          }}, 380);
+        }} else {{
+          playAbCard(curIdx + 1);
+        }}
+      }});
+    }}
     if (a.dataset.role === "cn") {{
       a.addEventListener("ended", () => {{
+        if (state.abCinema) {{
+          const nextIdx = Number(a.dataset.idx) + 1;
+          clearTimeout(state.abTimer);
+          state.abTimer = setTimeout(() => {{
+            if (state.abCinema) playAbCard(nextIdx);
+          }}, 550);
+          return;
+        }}
         if (!state.autoPlay) return;
         const nextIdx = Number(a.dataset.idx) + 1;
         const nextAudio = box.querySelector(`audio[data-role="cn"][data-idx="${{nextIdx}}"]`);
@@ -991,7 +1036,38 @@ function updateFlagSummary() {{
   document.getElementById("flag-summary").textContent = `已标记 ${{state.flagged.size}} 条待微调`;
 }}
 
+function playAbCard(idx) {{
+  const box = document.getElementById("line-list");
+  const card = box.querySelector(`.line-card[data-idx="${{idx}}"]`);
+  if (!card) {{
+    setAbCinema(false);
+    return;
+  }}
+  state.activeIdx = idx;
+  card.scrollIntoView({{ behavior: "smooth", block: "center" }});
+  const enAudio = card.querySelector(`audio[data-role="en"]`);
+  const cnAudio = card.querySelector(`audio[data-role="cn"]`);
+  const target = enAudio || cnAudio;
+  if (target) target.play().catch(() => {{}});
+  else setAbCinema(false);
+}}
+
+function setAbCinema(on) {{
+  if (on && state.autoPlay) setAutoPlay(false);
+  state.abCinema = on;
+  clearTimeout(state.abTimer);
+  const btn = document.getElementById("btn-ab-cinema");
+  btn.classList.toggle("active", on);
+  btn.textContent = on ? "⏹ 停止视频录制连播" : "🎬 视频录制连播 (原声→中配)";
+  if (on) {{
+    playAbCard(state.activeIdx || 0);
+  }} else {{
+    document.querySelectorAll("audio").forEach(a => a.pause());
+  }}
+}}
+
 function setAutoPlay(on) {{
+  if (on && state.abCinema) setAbCinema(false);
   state.autoPlay = on;
   const btn = document.getElementById("btn-autoplay");
   btn.classList.toggle("active", on);
@@ -1005,6 +1081,7 @@ function setAutoPlay(on) {{
   }}
 }}
 
+document.getElementById("btn-ab-cinema").addEventListener("click", () => setAbCinema(!state.abCinema));
 document.getElementById("btn-autoplay").addEventListener("click", () => setAutoPlay(!state.autoPlay));
 
 document.getElementById("btn-boost").addEventListener("click", () => {{

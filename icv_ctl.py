@@ -41,9 +41,11 @@ from mo2_pipeline import (
     pack_output_archive,
     regenerate_single_file,
     repair_missing_fuz_lips,
+    resolve_mod_owned_voice_keys,
     resolve_source_path,
     run_generation,
     save_splice_override,
+    save_splice_tail_override,
     save_style_override,
     save_text_override,
 )
@@ -106,14 +108,15 @@ def cmd_speakers(args: argparse.Namespace) -> int:
     store = VoiceProfileStore.load(out_dir)
     grouped: dict[tuple[str, str], list] = defaultdict(list)
     for w in work:
-        grouped[(w.plugin, w.voice_type)].append(w)
+        grouped[(w.plugin.lower(), w.voice_type.lower())].append(w)
 
     decode_dir = PROJECT_ROOT / "Temp" / "agent_speakers"
     if args.decode_samples:
         decode_dir.mkdir(parents=True, exist_ok=True)
 
     speakers = []
-    for (plugin, vt), items in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1])):
+    for (_plg_l, _vt_l), items in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1])):
+        plugin, vt = items[0].plugin, items[0].voice_type
         prof = store.resolve(plugin, vt)
         samples = []
         # Pick up to 3 diverse length samples (short, medium, long)
@@ -272,6 +275,7 @@ def cmd_lines(args: argparse.Namespace) -> int:
             "english_text": w.english_text,
             "stage_notes": w.stage_notes,
             "splice_prefix_sec": w.splice_prefix_sec,
+            "splice_tail_from_sec": w.splice_tail_from_sec,
             "style_override": w.style_override,
             "script_pitfalls": diagnose_tts_script_line(w.raw_chinese_text or "", w.chinese_text or "", w.stem),
             "source_path": str(w.source_path),
@@ -423,6 +427,8 @@ def cmd_override_text(args: argparse.Namespace) -> int:
     save_text_override(out_dir, args.stem, args.text, plugin=args.plugin, voice_type=args.voice_type)
     if args.splice_sec is not None:
         save_splice_override(out_dir, args.plugin, args.voice_type, args.stem, float(args.splice_sec))
+    if getattr(args, "splice_tail_sec", None) is not None:
+        save_splice_tail_override(out_dir, args.plugin, args.voice_type, args.stem, float(args.splice_tail_sec))
     if args.clear_style:
         save_style_override(out_dir, args.plugin, args.voice_type, args.stem, None)
     elif args.style is not None:
@@ -432,6 +438,7 @@ def cmd_override_text(args: argparse.Namespace) -> int:
         "key": make_voice_key(args.plugin, args.voice_type, args.stem),
         "text": args.text,
         "splice_prefix_sec": args.splice_sec,
+        "splice_tail_from_sec": getattr(args, "splice_tail_sec", None),
         "style_override": None if args.clear_style else args.style,
     })
 
@@ -462,15 +469,27 @@ def cmd_generate(args: argparse.Namespace) -> int:
     return _emit({"ok": True, **summary})
 
 
+def _resolve_cli_allowed_keys(args: argparse.Namespace) -> set[str] | None:
+    mods = getattr(args, "mods", None) or []
+    bsa_mods = getattr(args, "bsa_mods", None) or []
+    if not mods and not bsa_mods:
+        return None
+    return resolve_mod_owned_voice_keys(Path(args.mo2), mod_names=mods, bsa_mod_names=bsa_mods)
+
+
 def cmd_qa(args: argparse.Namespace) -> int:
     mo2 = Path(args.mo2)
     out_dir = _output_dir(mo2)
+    allowed_keys = _resolve_cli_allowed_keys(args)
     items = inspect_output_qa(
         out_dir,
         mo2_path=mo2,
         csv_path=getattr(args, "csv", None) or None,
         decode_audio_stats=args.decode,
         limit=args.top,
+        plugins=getattr(args, "plugins", None),
+        voice_types=getattr(args, "voice_types", None),
+        allowed_keys=allowed_keys,
     )
     if args.decode:
         qa_dir = PROJECT_ROOT / "Temp" / "agent_qa"
@@ -506,6 +525,7 @@ def cmd_regen(args: argparse.Namespace) -> int:
         output_mod_dir=out_dir,
         engine_name=args.engine or _resolve_engine(),
         splice_prefix_sec=args.splice_sec,
+        splice_tail_from_sec=getattr(args, "splice_tail_sec", None),
         style_override=style_arg,
     )
     return _emit({"ok": True, "fuz_path": str(fuz)})
@@ -514,17 +534,28 @@ def cmd_regen(args: argparse.Namespace) -> int:
 def cmd_pack(args: argparse.Namespace) -> int:
     out_dir = _output_dir(args.mo2)
     target = (PROJECT_ROOT / "Output_CN" / args.archive_name) if args.archive_name else None
-    built = pack_output_archive(out_dir, archive_path=target, plugins=args.plugins)
+    allowed_keys = _resolve_cli_allowed_keys(args)
+    built = pack_output_archive(
+        out_dir,
+        archive_path=target,
+        plugins=args.plugins,
+        voice_types=getattr(args, "voice_types", None),
+        allowed_keys=allowed_keys,
+    )
     return _emit({"ok": True, "archive_path": str(built)})
 
 
 def cmd_repair_lips(args: argparse.Namespace) -> int:
     mo2 = Path(args.mo2)
     out_dir = _output_dir(mo2)
+    allowed_keys = _resolve_cli_allowed_keys(args)
     res = repair_missing_fuz_lips(
         out_dir,
         mo2_path=mo2,
         csv_path=getattr(args, "csv", None) or None,
+        plugins=getattr(args, "plugins", None),
+        voice_types=getattr(args, "voice_types", None),
+        allowed_keys=allowed_keys,
     )
     return _emit(res, exit_code=0 if res.get("ok", True) else 1)
 
@@ -605,10 +636,13 @@ def cmd_export_showcase(args: argparse.Namespace) -> int:
     notes = {}
     if args.notes_json and Path(args.notes_json).is_file():
         notes = json.loads(Path(args.notes_json).read_text(encoding="utf-8"))
+    allowed_keys = _resolve_cli_allowed_keys(args)
     res = export_comparison_html(
         mo2_path=Path(args.mo2),
         output_dir=Path(args.out_dir) if args.out_dir else None,
         plugins=args.plugins,
+        voice_types=getattr(args, "voice_types", None),
+        allowed_keys=allowed_keys,
         csv_path=args.csv or None,
         title=args.title or "",
         subtitle=args.subtitle or "",
@@ -714,6 +748,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_ovr.add_argument("--stem", required=True)
     s_ovr.add_argument("--text", required=True)
     s_ovr.add_argument("--splice-sec", type=float, default=None)
+    s_ovr.add_argument("--splice-tail-sec", type=float, default=None, help="Splice original trailing vocalization from this timestamp (s) to end")
     s_ovr.add_argument("--style", default=None, help="Per-line acting style override (pass '' to force neutral)")
     s_ovr.add_argument("--clear-style", action="store_true", help="Remove per-line style override and inherit speaker profile")
 
@@ -721,11 +756,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_mod_filters(s_gen)
     s_gen.add_argument("--engine", default=None)
 
+    def _add_output_scope_filters(sp):
+        sp.add_argument("--plugins", nargs="*", default=None)
+        sp.add_argument("--voice-types", nargs="*", default=None, help="Filter by VoiceType or Plugin/VoiceType")
+        sp.add_argument("--mods", nargs="*", default=None, help="Filter to keys owned by these loose MO2 mods")
+        sp.add_argument("--bsa-mods", nargs="*", default=None, help="Filter to keys owned by these BSA MO2 mods")
+
     s_qa = sub.add_parser("qa", help="Inspect generated FUZ output and rank suspicious outliers")
     s_qa.add_argument("--mo2", required=True)
+    s_qa.add_argument("--csv", default="")
     s_qa.add_argument("--decode", action="store_true", help="Decode suspect FUZ & original audio to WAV for ear QA")
     s_qa.add_argument("--decode-all", action="store_true")
     s_qa.add_argument("--top", type=int, default=40)
+    _add_output_scope_filters(s_qa)
 
     s_reg = sub.add_parser("regen", help="Regenerate a single voice file + LIP + FUZ")
     s_reg.add_argument("--mo2", required=True)
@@ -736,13 +779,14 @@ def build_parser() -> argparse.ArgumentParser:
     s_reg.add_argument("--source", default="")
     s_reg.add_argument("--engine", default=None)
     s_reg.add_argument("--splice-sec", type=float, default=None)
+    s_reg.add_argument("--splice-tail-sec", type=float, default=None, help="Splice original trailing vocalization from this timestamp (s) to end")
     s_reg.add_argument("--style", default=None, help="Per-line acting style override (pass '' to force neutral)")
     s_reg.add_argument("--clear-style", action="store_true", help="Remove per-line style override and inherit speaker profile")
 
     s_pack = sub.add_parser("pack", help="Export standalone .7z/.zip voice pack archive")
     s_pack.add_argument("--mo2", required=True)
     s_pack.add_argument("--archive-name", default="")
-    s_pack.add_argument("--plugins", nargs="*", default=None)
+    _add_output_scope_filters(s_pack)
 
     sub.add_parser("design-presets", help="List built-in Skyrim character Voice Design archetypes")
 
@@ -781,16 +825,17 @@ def build_parser() -> argparse.ArgumentParser:
     s_show = sub.add_parser("export-showcase", help="Generate an interactive HTML bilingual & A/B comparison page")
     s_show.add_argument("--mo2", required=True)
     s_show.add_argument("--out-dir", default="")
-    s_show.add_argument("--plugins", nargs="*", default=None)
     s_show.add_argument("--csv", default="")
     s_show.add_argument("--title", default="")
     s_show.add_argument("--subtitle", default="")
     s_show.add_argument("--notes-json", default="")
     s_show.add_argument("--limit", type=int, default=400)
+    _add_output_scope_filters(s_show)
 
     s_rlip = sub.add_parser("repair-lips", help="Losslessly generate and mux missing FaceFX .lip data into existing .fuz files")
     s_rlip.add_argument("--mo2", required=True)
     s_rlip.add_argument("--csv", default="")
+    _add_output_scope_filters(s_rlip)
 
     return p
 

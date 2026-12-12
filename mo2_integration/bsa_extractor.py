@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import logging
 from dataclasses import dataclass
@@ -27,6 +28,98 @@ PROJECT_TOOLS_DIR = PROJECT_ROOT / "Tools"
 # Without this filter, BSA listings include sibling .lip files which would
 # leak into the work list as bogus TTS reference paths.
 _AUDIO_EXTENSIONS = frozenset({".fuz", ".wav", ".xwm", ".wem"})
+
+# In-memory cache for zero-subprocess binary BSA voice listing:
+# `(resolved_path, mtime_ns, size) -> list[Path]`
+_FAST_BSA_VOICE_CACHE: dict[tuple[str, int, int], list[Path]] = {}
+
+
+def fast_list_bsa_voice_files(bsa_path: Path) -> list[Path] | None:
+    """Read `sound/voice/*` audio entries directly from a Skyrim LE/SE `.bsa`
+    (`v103`–`v105`) binary header & folder table in <1ms without spawning `BSArch.exe`.
+
+    Returns:
+        `list[Path]` (POSIX-style relative paths) on valid standard BSA with directory
+        and file name tables, or `None` if unrecognized so callers can fall back to CLI.
+    """
+    bsa_path = Path(bsa_path)
+    try:
+        st = bsa_path.stat()
+    except OSError:
+        return None
+
+    cache_key = (str(bsa_path.resolve()), int(st.st_mtime_ns), st.st_size)
+    cached = _FAST_BSA_VOICE_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+
+    try:
+        with bsa_path.open("rb") as f:
+            hdr = f.read(36)
+            if len(hdr) < 36 or hdr[:4] != b"BSA\x00":
+                return None
+            (
+                version,
+                folder_offset,
+                archive_flags,
+                folder_count,
+                _file_count,
+                _total_folder_name_len,
+                total_file_name_len,
+                _file_flags,
+            ) = struct.unpack("<8I", hdr[4:36])
+            if version not in (103, 104, 105):
+                return None
+            # Bit 0 (0x1): include directory names; Bit 1 (0x2): include file names
+            if not (archive_flags & 0x1) or not (archive_flags & 0x2):
+                return None
+
+            rec_size = 24 if version == 105 else 16
+            f.seek(folder_offset)
+            folder_recs = f.read(folder_count * rec_size)
+            if len(folder_recs) < folder_count * rec_size:
+                return None
+
+            folder_file_counts = [
+                struct.unpack_from("<I", folder_recs, i * rec_size + 8)[0]
+                for i in range(folder_count)
+            ]
+
+            voice_spans: list[tuple[str, int, int]] = []
+            file_idx = 0
+            for cnt in folder_file_counts:
+                nlen_b = f.read(1)
+                if not nlen_b:
+                    return None
+                fname_raw = f.read(nlen_b[0])
+                folder_name = (
+                    fname_raw.rstrip(b"\x00")
+                    .decode("latin-1", errors="replace")
+                    .replace("\\", "/")
+                )
+                f.seek(cnt * 16, 1)
+                if folder_name.lower().startswith("sound/voice/"):
+                    voice_spans.append((folder_name, file_idx, cnt))
+                file_idx += cnt
+
+            if not voice_spans:
+                _FAST_BSA_VOICE_CACHE[cache_key] = []
+                return []
+
+            names_blob = f.read(total_file_name_len)
+            all_names = names_blob.split(b"\x00")
+            out: list[Path] = []
+            for folder_name, start_idx, cnt in voice_spans:
+                for j in range(start_idx, min(start_idx + cnt, len(all_names))):
+                    fn = all_names[j].decode("latin-1", errors="replace")
+                    dot = fn.rfind(".")
+                    if dot != -1 and fn[dot:].lower() in _AUDIO_EXTENSIONS:
+                        out.append(Path(f"{folder_name}/{fn}"))
+
+            _FAST_BSA_VOICE_CACHE[cache_key] = out
+            return list(out)
+    except OSError:
+        return None
 
 
 class BSAExtractorError(Exception):
@@ -98,6 +191,10 @@ class BSAExtractor:
         bsa_path = Path(bsa_path)
         if not bsa_path.exists():
             raise BSAExtractorError(f"BSA not found: {bsa_path}")
+
+        fast_res = fast_list_bsa_voice_files(bsa_path)
+        if fast_res is not None:
+            return fast_res
 
         # BSArch v0.9c CLI: "BSArch.exe <archive> -list" — NOT "BSArch list <archive>".
         # The wrong form makes BSArch try to open a file literally named "list"

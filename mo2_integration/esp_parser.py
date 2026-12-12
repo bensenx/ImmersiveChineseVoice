@@ -34,6 +34,52 @@ ESL_FLAG = 0x00000200
 _VOICE_FORMID_SUFFIX_RE = re.compile(r"_([0-9a-f]{6,8})_(\d+)$", re.IGNORECASE)
 _BACKUP_PLUGIN_SUFFIXES = (".mohidden", ".bak", ".old", ".orig")
 
+_NON_EN_CN_ILSTRINGS_LANGS = frozenset({
+    "french", "german", "italian", "spanish", "polish", "russian", "czech",
+    "japanese", "korean", "portuguese", "brazilian", "turkish",
+    "fr", "de", "it", "es", "pl", "ru", "cs", "ja", "jp", "ko", "kr", "pt", "ptbr", "tr",
+})
+_FOREIGN_NON_EN_RE = re.compile(
+    r"[¡¿\u0400-\u04ff\u3040-\u30ff\uac00-\ud7af]"
+    r"|\b(?:basta|juegos|muéstrate|señor|estás|quién|qué|cómo|donde|dónde|tiene|sentido"
+    r"|vous|êtes|avec|dans|mais|nicht|dich|mein|jetzt|questo|quello)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_ilstrings_stem_and_lang(filename: str) -> tuple[str, str] | None:
+    """Split `<plugin_stem>_<language>.ilstrings` using the LAST underscore so
+    plugin names containing underscores (e.g. `my_mod_english.ilstrings`) parse accurately.
+    """
+    low = filename.lower()
+    if not low.endswith(".ilstrings"):
+        return None
+    base = low[:-10]
+    sep = base.rfind("_")
+    if sep <= 0:
+        return None
+    return base[:sep], base[sep + 1:]
+
+
+def _is_relevant_ilstrings_filename(filename: str) -> bool:
+    """Keep English and Chinese `.ilstrings` tables while rejecting Spanish/French/German/etc.
+    (Note: Chinese Skyrim patches often ship Chinese text inside `*_english.ilstrings`.)
+    """
+    parsed = _split_ilstrings_stem_and_lang(filename)
+    if parsed is None:
+        return False
+    _stem, lang = parsed
+    return lang not in _NON_EN_CN_ILSTRINGS_LANGS
+
+
+def _looks_non_english_foreign(text: str) -> bool:
+    """Detect non-English foreign scripts/markers (Spanish, Russian, Japanese, French, German)
+    so foreign backup ESPs or `.ilstrings` never poison `english_text` (`ref_text`).
+    """
+    if not text:
+        return False
+    return bool(_FOREIGN_NON_EN_RE.search(text))
+
 # Cache parsed BSA string tables by `(resolved_bsa_path, mtime_ns, size)` -> `{filename_lower: dict[int, str]}`
 _BSA_STRINGS_CACHE: dict[tuple[str, int, int], dict[str, dict[int, str]]] = {}
 
@@ -284,7 +330,7 @@ def read_bsa_ilstrings(bsa_path: Path) -> dict[str, dict[int, str]]:
                         else ""
                     )
                     name_idx += 1
-                    if not is_strings or not fname.lower().endswith(".ilstrings"):
+                    if not is_strings or not _is_relevant_ilstrings_filename(fname):
                         continue
 
                     is_comp = default_comp ^ bool(fsize_flags & 0x40000000)
@@ -375,11 +421,11 @@ class _StringsRootIndex:
                 try:
                     with os.scandir(strings_sub) as sit:
                         for f in sit:
-                            low = f.name.lower()
-                            if low.endswith(".ilstrings") and f.is_file(follow_symlinks=False):
-                                sep = low.find("_")
-                                if sep > 0:
-                                    ilstrs.append((low[:sep], Path(f.path)))
+                            if not f.is_file(follow_symlinks=False):
+                                continue
+                            parsed = _split_ilstrings_stem_and_lang(f.name)
+                            if parsed is not None and parsed[1] not in _NON_EN_CN_ILSTRINGS_LANGS:
+                                ilstrs.append((parsed[0], Path(f.path)))
                 except OSError:
                     pass
 
@@ -429,8 +475,15 @@ def _find_strings_for_plugin(
     def ingest_table(table: dict[int, str], *, overwrite: bool) -> None:
         if not table:
             return
-        sample = list(table.values())[:25]
-        target = cn_table if any(_has_cjk(s) for s in sample) else en_table
+        sample = [s for s in list(table.values())[:40] if s and s.strip()]
+        if any(_has_cjk(s) for s in sample):
+            target = cn_table
+        else:
+            # Guard against mislabelled Spanish/French/Russian tables named `*_english.ilstrings`
+            foreign_hits = sum(1 for s in sample if _looks_non_english_foreign(s))
+            if sample and foreign_hits >= max(2, len(sample) // 4):
+                return
+            target = en_table
         if overwrite:
             target.update(table)
         else:
@@ -467,7 +520,7 @@ def _find_strings_for_plugin(
             try:
                 for f in local_sdir.iterdir():
                     low = f.name.lower()
-                    if f.is_file() and low.startswith(f"{stem_low}_") and low.endswith(".ilstrings"):
+                    if f.is_file() and low.startswith(f"{stem_low}_") and _is_relevant_ilstrings_filename(low):
                         seen_files.add(f)
                         ingest_table(load_string_table(f), overwrite=True)
             except OSError:
@@ -516,7 +569,7 @@ def _find_strings_for_plugin(
             if not f.is_file():
                 continue
             low = f.name.lower()
-            if not low.startswith(f"{stem_low}_") or not low.endswith(".ilstrings"):
+            if not low.startswith(f"{stem_low}_") or not _is_relevant_ilstrings_filename(low):
                 continue
             ingest_table(load_string_table(f), overwrite=True)
 
@@ -647,6 +700,8 @@ def parse_plugin_bytes(
                                 raw_txt = _decode_bytes(sdata).strip()
                                 if _has_cjk(raw_txt):
                                     cn_txt, en_txt = raw_txt, ""
+                                elif _looks_non_english_foreign(raw_txt):
+                                    cn_txt, en_txt = "", ""
                                 else:
                                     cn_txt, en_txt = "", raw_txt
 
@@ -822,7 +877,7 @@ def load_dsd_dialogue_lines(
                             info_edid=edid,
                             text=str_val,
                         ))
-                    elif str_val and not _has_cjk(str_val):
+                    elif str_val and not _has_cjk(str_val) and not _looks_non_english_foreign(str_val):
                         en_lines.append(ExtractedInfoLine(
                             owner_plugin=owner,
                             local_form_id=local_fid,
@@ -832,7 +887,7 @@ def load_dsd_dialogue_lines(
                             text=str_val,
                         ))
 
-                    if orig_val and not _has_cjk(orig_val):
+                    if orig_val and not _has_cjk(orig_val) and not _looks_non_english_foreign(orig_val):
                         en_lines.append(ExtractedInfoLine(
                             owner_plugin=owner,
                             local_form_id=local_fid,
