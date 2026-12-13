@@ -55,6 +55,8 @@
     "step1.csv_hint": "若模组已在 MO2 内安装汉化补丁，直接留空即可；提供双语 CSV 可额外补充英文参考文本。",
 
     "step1.engine_label": "选择本地语音克隆引擎",
+    "step1.workers": "并行推理进程",
+    "step1.workers_auto": "根据显存和任务量自动选择",
     "step1.engine_hint": "灰色卡片代表尚未下载模型权重，双击运行根目录 install_dependencies.bat 即可随时增装。",
     "step1.engine_disabled_tooltip": "尚未安装该引擎模型权重。请运行 install_dependencies.bat 勾选安装。",
     "step1.engine_switch_pending": "引擎切换将在下一批任务生效（当前正在运行的任务保持原引擎）。",
@@ -208,10 +210,10 @@
     "step5.activation.step5": "照常通过 SKSE 启动游戏，享受全中文沉浸配音！",
 
     "preview.title": "已生成语音预览 & 智能质检工作台",
-    "preview.subtitle": "支持中英双语一键对比试听、按时长比自动筛查可疑条目、修改台词单句重制或彻底移除。",
+    "preview.subtitle": "对照波形、中文转写和角色声纹复核台词，试听返工候选并选择采用或回滚。",
     "preview.btn_back": "← 返回配音向导",
     "preview.search_ph": "按文件名、角色音色、插件名或中文台词检索…",
-    "preview.only_suspect": "仅看疑似异常（时长偏差 / 极小体积）",
+    "preview.only_suspect": "仅看疑似异常",
     "preview.kpi.total": "已生成语音总数",
     "preview.kpi.suspect": "疑似异常待复核",
     "preview.kpi.edited": "人工重制微调",
@@ -372,6 +374,8 @@
     "step1.csv_hint": "If your mods already have Chinese ESP/STRINGS patches enabled in MO2, leave this blank. Providing a bilingual CSV adds English reference transcripts.",
 
     "step1.engine_label": "Select Local Voice Cloning Engine",
+    "step1.workers": "Parallel inference workers",
+    "step1.workers_auto": "Automatic by VRAM and queue size",
     "step1.engine_hint": "Dimmed cards do not have weights downloaded yet — run install_dependencies.bat anytime to add engines.",
     "step1.engine_disabled_tooltip": "Model weights not installed yet. Run install_dependencies.bat to install this engine.",
     "step1.engine_switch_pending": "Engine switch will apply to the next run (active batch keeps current engine).",
@@ -525,10 +529,10 @@
     "step5.activation.step5": "Launch Skyrim via SKSE and enjoy!",
 
     "preview.title": "Generated Voice Preview & QA Inspector",
-    "preview.subtitle": "A/B compare Chinese vs. original English audio, filter duration/size outliers, or edit text to re-synthesize individual lines.",
+    "preview.subtitle": "Check timing, transcripts and voice consistency. Compare takes, adopt a candidate or restore a previous version.",
     "preview.btn_back": "← Back to Wizard",
     "preview.search_ph": "Search by stem, VoiceType, plugin, or Chinese text…",
-    "preview.only_suspect": "Suspect Outliers Only (Duration / Tiny File)",
+    "preview.only_suspect": "Flagged lines only",
     "preview.kpi.total": "Generated Voices",
     "preview.kpi.suspect": "Suspect Outliers",
     "preview.kpi.edited": "Manually Tuned",

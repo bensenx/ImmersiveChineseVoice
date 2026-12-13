@@ -136,6 +136,29 @@ def timing(samples, rate):
                 marks=marks, peak_db=round(peak, 2))
 
 
+TRIMS = "trim_tail_overrides.json"
+
+
+def trim_silence(path):
+    """Opt-in edit before lip sync. Preserve a 350 ms pause and any audible room decay."""
+    samples, rate = read_wav(path)
+    stats = timing(samples, rate)
+    if stats["tail"] < .8 or stats["peak_db"] < -48:
+        return 0.
+    # Also retain isolated consonants and soft breath impulses between RMS windows.
+    peaks = np.flatnonzero(np.abs(samples.astype(np.int32)) > 100)
+    if not peaks.size:
+        return 0.
+    keep = int(max(len(samples)-stats["tail"]*rate, peaks[-1]+1)+.35*rate)
+    if keep >= len(samples):
+        return 0.
+    trimmed = samples[:keep].copy()
+    fade = max(1, int(.02*rate))
+    trimmed[-fade:] = trimmed[-fade:]*np.linspace(1., 0., fade)
+    atomic_write(path, wav_bytes(trimmed, rate))
+    return (len(samples)-keep)/rate
+
+
 def syllables(text):
     from voice_profiles import get_skyrim_pinyin
     return get_skyrim_pinyin(re.sub(r"[^\u4e00-\u9fff]", "", text)).lower().split()

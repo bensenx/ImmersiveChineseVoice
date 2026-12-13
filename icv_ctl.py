@@ -287,7 +287,10 @@ def cmd_set_profile(args: argparse.Namespace) -> int:
     out_dir = _output_dir(args.mo2)
     store = VoiceProfileStore.load(out_dir)
     base = store.default_profile if args.default else store.resolve(args.plugin, args.voice_type)
-    data = base.to_dict()
+    import director_cast as cast
+    profile = VoiceProfile.from_dict(base.to_dict())
+    cast.configure(profile, {k: getattr(args, k) for k in cast.CONTROLS if getattr(args, k, None) is not None})
+    data = profile.to_dict()
 
     if args.engine is not None:
         data["engine"] = args.engine
@@ -489,6 +492,7 @@ def cmd_qa(args: argparse.Namespace) -> int:
         decode_audio_stats=args.decode or args.decode_all or args.analyse,
         transcribe=args.asr,
         asr_device=args.asr_device,
+        check_speakers=args.voiceprint,
         limit=args.top,
         plugins=getattr(args, "plugins", None),
         voice_types=getattr(args, "voice_types", None),
@@ -707,6 +711,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_prof.add_argument("--speed-mode", choices=["fixed", "dynamic"], default=None)
     s_prof.add_argument("--speed", type=float, default=None)
     s_prof.add_argument("--fx", default=None)
+    for flag in ("adaptive-room", "early-echo", "reuse-duplicates"):
+        s_prof.add_argument("--" + flag, action=argparse.BooleanOptionalAction, default=None)
+    for flag in ("age-note", "texture"):
+        s_prof.add_argument("--" + flag)
+    for flag in ("pitch-min", "pitch-max"):
+        s_prof.add_argument("--" + flag, type=float)
     s_prof.add_argument("--reverb-mix", type=float, default=None, help="Parallel convolution reverb intensity multiplier (0.0-2.0)")
     s_prof.add_argument("--spatial-match", type=lambda v: v.lower() in ("1", "true", "yes"), default=None)
     s_prof.add_argument("--denoise", type=lambda v: v.lower() in ("1", "true", "yes"), default=None)
@@ -771,6 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_qa.add_argument("--decode", action="store_true", help="Decode suspect FUZ & original audio to WAV for ear QA")
     s_qa.add_argument("--decode-all", action="store_true")
     s_qa.add_argument("--analyse", action="store_true", help="Analyse all selected clips before ranking")
+    s_qa.add_argument("--voiceprint", action="store_true", help="Compare speaker consistency locally with CAMPPlus")
     s_qa.add_argument("--asr", action="store_true", help="Full local Mandarin transcript and timing QA")
     s_qa.add_argument("--asr-device", choices=("auto", "cpu", "cuda"), default="auto")
     s_qa.add_argument("--top", type=int, default=40)

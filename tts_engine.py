@@ -513,12 +513,6 @@ class VoxCPMEngine(_SubprocessJSONEngine):
     ) -> bool:
         if speed != 1.0:
             self._warn_unsupported("explicit speed multiplier", f"(speed={speed:.2f}; use control prompt instead)")
-        if emotion_audio and not control:
-            self._warn_unsupported(
-                "a separate emotion audio prompt",
-                "Use `control` natural-language style prompt on VoxCPM2.",
-            )
-
         request: dict = {
             "cmd": "generate",
             "ref_audio": os.path.abspath(str(reference_audio)),
@@ -527,6 +521,8 @@ class VoxCPMEngine(_SubprocessJSONEngine):
             "denoise": bool(denoise),
             "use_cn_anchor": bool(use_cn_anchor),
         }
+        if emotion_audio and ref_text and cloning_mode == "ultimate":
+            request["acting_wav"] = os.path.abspath(str(emotion_audio))
         if ref_text:
             request["ref_text"] = ref_text
         if control:

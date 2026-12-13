@@ -267,6 +267,11 @@
                 <option value="cosyvoice3">Fun-CosyVoice3-0.5B</option>
                 <option value="qwen">Qwen3-TTS</option>
               </select>
+              <label class="field-label" for="gpu-workers" data-i18n="step1.workers">并行推理进程</label>
+              <select id="gpu-workers" class="text-input">
+                <option value="0" data-i18n="step1.workers_auto">根据显存和任务量自动选择</option>
+                <option>1</option><option>2</option><option>3</option>
+              </select>
               <span class="field-hint" data-i18n="step1.engine_hint">灰色卡片代表尚未下载模型权重，双击运行根目录 install_dependencies.bat 即可随时增装。</span>
             </div>
           </div>
@@ -550,6 +555,7 @@
             </div>
             <progress id="progress-bar" class="sr-only" value="0" max="100"></progress>
             <div id="progress-meta" class="sr-only"></div>
+            <div id="verified-count" class="field-hint" role="status"></div>
 
             <div class="kpi-grid kpi-compact">
               <div class="kpi-card">
@@ -639,7 +645,7 @@
           <div class="section-header">
             <div>
               <h2 data-i18n="preview.title">已生成语音预览 & 智能质检工作台</h2>
-              <p class="section-sub" data-i18n="preview.subtitle">支持中英双语一键对比试听、按时长比自动筛查可疑条目、修改台词单句重制或彻底移除。</p>
+              <p class="section-sub" data-i18n="preview.subtitle">对照波形、中文转写和角色声纹复核台词，试听返工候选并选择采用或回滚。</p>
             </div>
             <div class="action-bar">
               <button type="button" id="btn-preview-back" class="btn-secondary" data-i18n="preview.btn_back">← 返回配音向导</button>
@@ -679,7 +685,7 @@
             </div>
             <label class="toggle-chip toggle-chip-warn">
               <input type="checkbox" id="preview-only-suspect">
-              <span data-i18n="preview.only_suspect">仅看疑似异常（时长偏差 / 极小体积）</span>
+              <span data-i18n="preview.only_suspect">仅看疑似异常</span>
             </label>
             <div class="tree-controls">
               <button type="button" id="btn-preview-expand" class="btn-ghost btn-sm" data-i18n="step3.btn_expand_all">展开全部</button>

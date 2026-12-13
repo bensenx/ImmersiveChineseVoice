@@ -26,7 +26,8 @@ from filter_logic import BLOCKED_TEXTS, diagnose_tts_script_line, load_blocklist
 from mo2_integration.bsa_extractor import fast_list_bsa_voice_files
 from mo2_integration.csv_sync import sync_selections_to_csv
 from mo2_integration.mo2_config import MO2Config, MO2ConfigError
-from mo2_integration.progress_tracker import ProgressTracker
+from mo2_integration.progress_tracker import ProgressTracker, format_seconds
+import director_perf as speedlog
 from mo2_integration.session_state import SessionState, SessionStatus
 from mo2_integration.user_selections import SelectionReason, UserSelections
 from mo2_pipeline import (
@@ -304,6 +305,14 @@ def api_save_config():
     cfg.update({k: v for k, v in incoming.items() if k in allowed_keys})
     _save_config(cfg)
     return jsonify({"ok": True})
+
+
+@app.route("/api/estimate")
+def estimate_time():
+    cfg = _load_config()
+    n = max(0, request.args.get("count", 0, type=int))
+    workers = (cfg.get("perf") or {}).get("gpu_workers", 0)
+    return jsonify(seconds=speedlog.estimate(cfg.get("tts_engine") or DEFAULT_ENGINE, workers, count=n))
 
 
 @app.route("/api/health")
@@ -625,6 +634,7 @@ def api_qa():
         csv_path=csv_path or None,
         decode_audio_stats=decode_stats,
         transcribe=request.args.get("asr") == "1",
+        check_speakers=request.args.get("voiceprint") == "1",
         limit=0,
     )
     offset = max(0, request.args.get("offset", 0, type=int))
@@ -1248,14 +1258,25 @@ def on_start_process(data):
     _active_session["state"] = session
     _active_session["pause_requested"] = False
 
+    from mo2_pipeline import _resolve_gpu_worker_count
+    profiles = VoiceProfileStore.load(output_dir)
+    jobs = []
+    for item in todo:
+        profile = profiles.resolve(item.plugin, item.voice_type)
+        jobs.append((profile.engine or engine_name, profile, item.spoken_text or item.chinese_text))
+    engines = {job[0] for job in jobs}
+    workers = _resolve_gpu_worker_count(jobs[0][0], len(jobs), perf) if len(engines) == 1 else 1
+    prediction = speedlog.estimate(engine_name, workers, jobs)
     socketio.emit("work_planned", {
+        "eta_display": format_seconds(prediction) if prediction else None,
+        "gpu_workers": workers,
         "total": len(all_keys),
         "todo": len(todo),
         "skipped_existing": skipped_existing,
         "engine": engine_name,
     })
 
-    tracker = ProgressTracker(total=len(todo))
+    tracker = ProgressTracker(total=len(todo), prior_seconds=prediction)
 
     def progress_cb(file_name: str, voice_type: str, plugin: str):
         tracker.advance(file_name, voice_type, plugin)
@@ -1270,6 +1291,9 @@ def on_start_process(data):
     def verified_cb(key):
         session.mark_complete(key)
         session.save()
+        count = len(session.completed_files)
+        if count % 10 == 0 or count == len(all_keys):
+            socketio.emit("verified", {"done": count, "total": len(all_keys)})
 
     def phase_cb(phase: str):
         session.phase = phase
@@ -1305,6 +1329,7 @@ def on_start_process(data):
                 socketio.emit("complete", {
                     "generated": summary["generated"],
                     "verified_keys": summary["verified_keys"],
+                    "performance": summary.get("performance"),
                     "skipped_error": summary["skipped_error"],
                     "skipped_existing": skipped_existing,
                     "recovered": summary.get("recovered", 0),

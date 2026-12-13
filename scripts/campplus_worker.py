@@ -47,14 +47,16 @@ def main() -> int:
         real_stdout.write(json.dumps(msg) + "\n")
         real_stdout.flush()
 
+    sys.path.insert(0, os.getcwd())
     import torch
     import torchaudio
+    import wave
     from huggingface_hub import hf_hub_download
     from indextts.s2mel.modules.campplus.DTDNN import CAMPPlus
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info("Loading CAMPPlus on %s...", device)
-    ckpt = hf_hub_download("funasr/campplus", filename="campplus_cn_common.bin")
+    ckpt = hf_hub_download("funasr/campplus", filename="campplus_cn_common.bin", local_files_only=True)
     model = CAMPPlus(feat_dim=80, embedding_size=192)
     model.load_state_dict(torch.load(ckpt, map_location="cpu"))
     model = model.to(device).eval()
@@ -62,7 +64,15 @@ def main() -> int:
 
     @torch.no_grad()
     def embed(path: str):
-        audio, sr = torchaudio.load(path)
+        try:
+            with wave.open(path, "rb") as wav:
+                if wav.getsampwidth() != 2:
+                    raise wave.Error("Expected PCM16")
+                sr = wav.getframerate()
+                raw = bytearray(wav.readframes(sr*MAX_SECONDS))
+                audio = torch.frombuffer(raw, dtype=torch.int16).reshape(-1, wav.getnchannels()).T.float()/32768
+        except wave.Error:
+            audio, sr = torchaudio.load(path)
         if audio.shape[0] > 1:  # mixdown to mono
             audio = audio.mean(dim=0, keepdim=True)
         if sr != TARGET_SR:

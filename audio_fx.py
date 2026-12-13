@@ -550,6 +550,7 @@ def restore_reference_spatial_tail(
     stem: str = "",
     intensity: float = 1.0,
     already_ultimate: bool = False,
+    suppress_haas: bool = False,
     precomputed_spatial: dict | None = None,
 ) -> str:
     """Automatically restore reverberant space & decay tail when `reference_wav` is wet,
@@ -583,7 +584,7 @@ def restore_reference_spatial_tail(
         generated_wav,
         chosen,
         intensity=eff_mult,
-        suppress_haas=already_ultimate,
+        suppress_haas=suppress_haas or already_ultimate,
     )
     return chosen if ok else "none"
 

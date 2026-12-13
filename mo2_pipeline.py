@@ -19,6 +19,8 @@ from datetime import datetime
 import json
 import logging
 import os
+import time
+import director_perf as speedlog
 import queue
 import re
 import shutil
@@ -29,6 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 import director_audio as da
+import director_cast as cast
 from audio_fx import (
     analyze_spatial_acoustics,
     analyze_wav_acoustics,
@@ -507,6 +510,8 @@ class WorkItem:
     kind: str = "voice"         # "voice" | "dbvo" | "fx"
     splice_prefix_sec: float = 0.0
     splice_tail_from_sec: float = 0.0
+    emotion: str = ""
+    trim_tail: bool = False
     spoken_text: str = ""
     style_override: str | None = None  # None = inherit VoiceProfile.control; "" = force neutral
 
@@ -1000,6 +1005,8 @@ def build_work_list(
     splice_overrides = load_splice_overrides(output_dir_for_overrides)
     splice_tail_overrides = load_splice_tail_overrides(output_dir_for_overrides)
     style_overrides = load_style_overrides(output_dir_for_overrides)
+    emotions = da.read_json(output_dir_for_overrides / cast.EMOTIONS)
+    trims = da.read_json(output_dir_for_overrides / da.TRIMS)
 
     # Unify display casing for `plugin` and `voice_type` across BSA (all-lowercase) + Loose
     # (Mixed/TitleCase) merges so VoiceBank, Runalip folders, and Speaker cards never split!
@@ -1090,6 +1097,8 @@ def build_work_list(
             splice_prefix_sec=splice_sec,
             splice_tail_from_sec=splice_tail_sec,
             style_override=line_style,
+            emotion=emotions.get(item_key, ""),
+            trim_tail=bool(trims.get(item_key)),
         ))
 
     # 2. DBVO Special Mod items
@@ -1210,9 +1219,9 @@ def _manifest_params(
         params.update(profile.manifest_signature())
     if style_override is not None:
         params["line_style"] = style_override
-    if splice_prefix_sec > 0.05:
+    if splice_prefix_sec > 0:
         params["splice_prefix_sec"] = round(float(splice_prefix_sec), 3)
-    if splice_tail_from_sec > 0.05:
+    if splice_tail_from_sec > 0:
         params["splice_tail_from_sec"] = round(float(splice_tail_from_sec), 3)
     return params
 
@@ -1362,6 +1371,16 @@ def _work_params(item, profile, store, engine_name, perf):
     item.spoken_text = apply_tts_text_overrides(item.chinese_text, store.pronunciation_overrides)
     params = _manifest_params(engine_name, perf, profile, item.style_override,
                               item.splice_prefix_sec, item.splice_tail_from_sec)
+    models = vars(store).setdefault("_model_ids", {})
+    if params["engine"] not in models:
+        models[params["engine"]] = speedlog.model_id(params["engine"])
+    designed, _ = _resolve_designed_voice_entry(profile)
+    params["inputs"] = speedlog.inputs(store.path.parent, item.plugin, item.voice_type, item.source_path,
+                                       profile, models[params["engine"]], designed)
+    if item.trim_tail:
+        params["trim_tail"] = True
+    if item.emotion:
+        params["acting"] = [item.emotion, profile.acting_refs.get(item.emotion, {}).get("sha")]
     if item.spoken_text != item.chinese_text:
         params["spoken_text"] = item.spoken_text
     return params
@@ -1454,7 +1473,7 @@ def build_or_get_mo2_voice_bank(
         if filtered:
             candidates = filtered
 
-    sig = ",".join(sorted(f"{p.name}:{p.stat().st_size}" for p in candidates[:64] if p.exists()))
+    sig = da.digest(sorted((p.name, speedlog.content(p)) for p in candidates if p.exists()))
     if bank_wav.exists() and meta_json.exists():
         try:
             if json.loads(meta_json.read_text(encoding="utf-8")).get("sig") == sig:
@@ -1464,7 +1483,7 @@ def build_or_get_mo2_voice_bank(
 
     min_needed = 1 if custom_stems else 2
     if len(candidates) < min_needed:
-        return None
+        return bank_wav if bank_wav.is_file() and not custom_stems else None
 
     built = build_bank_from_files(
         candidates,
@@ -1615,10 +1634,13 @@ def run_generation(
     delivered = []
     failed_pack = []
     recovered = []
+    timing = speedlog.Batch(1)
 
     def finish_batch(batch, notify=False, recovering=False):
+        started = time.monotonic()
         packed = _lip_and_pack(batch, voice_wav_root, output_mod_dir,
                                on_phase_change if notify else None)
+        timing.pack += time.monotonic()-started
         success = {i.key for i in packed}
         with state_lock:
             for it in batch:
@@ -1679,7 +1701,8 @@ def run_generation(
     bank_lock = threading.Lock()
 
     def get_voice_bank(item: WorkItem, prof: VoiceProfile) -> Path | None:
-        if prof.reference_mode not in ("auto", "voice_bank") or item.kind != "voice":
+        if (prof.acting_refs.get("base") or prof.custom_ref_path or prof.cloning_mode == "ultimate"
+                or prof.reference_mode not in ("auto", "voice_bank") or item.kind != "voice"):
             return None
         spk_key = (item.plugin.lower(), item.voice_type.lower())
         with bank_lock:
@@ -1704,6 +1727,7 @@ def run_generation(
         else 1
     )
 
+    timing.workers = num_gpu_workers
     generated_count = 0
     skipped_error = 0
     unpacked_batch: list[WorkItem] = []
@@ -1713,6 +1737,7 @@ def run_generation(
         it.key
         for it, pr, _pm in pending_items
         if pr.cloning_mode == "ultimate" and not it.english_text and it.key not in ref_transcripts
+        and not (pr.acting_refs.get("base") or pr.custom_ref_path or it.emotion)
     }
 
     # Async background LIP + FUZ packer so GPU never stalls between batches
@@ -1726,7 +1751,7 @@ def run_generation(
         pending_pack_futures.append(fut)
 
     def _process_one_item(
-        eng,
+        get_engine,
         active_engine_name: str,
         item: WorkItem,
         prof: VoiceProfile,
@@ -1791,6 +1816,8 @@ def run_generation(
         # If reference carries a continuous Oblivion/spectral ambient drone on an un-styled profile,
         # try CPU Whisper fallback if transcript wasn't pre-extracted so VoxCPM2 Ultimate can
         # natively preserve the exact non-speech ambient drone + actress chorus!
+        if prof.acting_refs.get("base") or prof.custom_ref_path or item.emotion:
+            allow_auto_ult = False
         if allow_auto_ult and not effective_ref_text:
             auto_drone_en = _transcribe_english_ref_cpu(ref_wav)
             if auto_drone_en:
@@ -1823,7 +1850,15 @@ def run_generation(
             )
         )
 
-        ok = eng.generate(
+        eff_timbre_ref, emo_ref, effective_cloning_mode, effective_ref_text, effective_control, effective_cn_anchor = cast.direct(
+            prof, active_engine_name, item.emotion, eff_timbre_ref, emo_ref, effective_cloning_mode,
+            effective_ref_text, effective_control, effective_cn_anchor, neutral=item.style_override == "")
+        item_params["inputs"] = speedlog.inputs(output_mod_dir, item.plugin, item.voice_type,
+                                                  item.source_path, prof, item_params["inputs"]["model"], designed_wav)
+        tts_start = time.monotonic()
+        ok, hit = speedlog.render(
+            get_engine, output_mod_dir, item.key, item_params["inputs"]["model"], perf,
+            prof.reuse_duplicates, fresh=out_wav.with_suffix(".stage.json").exists(),
             reference_audio=str(eff_timbre_ref),
             text=tts_text,
             output_path=str(out_wav),
@@ -1845,20 +1880,10 @@ def run_generation(
                 skipped_error += 1
             return
 
+        post_start = time.monotonic()
         already_ult_wet = bool(effective_cloning_mode == "ultimate" and ref_spatial.get("is_wet"))
-        if fx_to_apply and fx_to_apply != "none":
-            eff_mix = float(prof.reverb_mix) * (0.72 if already_ult_wet else 1.0)
-            apply_vocal_fx_preset(out_wav, fx_to_apply, intensity=eff_mix, suppress_haas=already_ult_wet)
-        elif prof.spatial_match and not using_designed and ref_spatial.get("is_wet"):
-            restore_reference_spatial_tail(
-                out_wav,
-                ref_wav,
-                voice_type=item.voice_type,
-                stem=item.stem,
-                intensity=float(prof.reverb_mix),
-                already_ultimate=already_ult_wet,
-                precomputed_spatial=ref_spatial,
-            )
+        cast.mix_room(prof, out_wav, ref_wav, fx_to_apply, ref_spatial, already_ult_wet,
+                      using_designed, item.voice_type, item.stem)
 
         if item.kind == "fx":
             remix_ambient_bed(ref_wav, out_wav)
@@ -1866,12 +1891,15 @@ def run_generation(
         if prof.loudness_match:
             match_loudness_to_reference(out_wav, ref_wav, clamp_dialogue_band=using_designed)
 
+        if item.trim_tail and not item.splice_tail_from_sec:
+            da.trim_silence(out_wav)
         _splice(ref_wav, out_wav, item.splice_prefix_sec, item.splice_tail_from_sec)
 
         da.save_json(out_wav.with_suffix(".stage.json"), _stage_key(item, item_params, out_wav))
         batch_to_pack: list[WorkItem] | None = None
         need_flush = False
         with state_lock:
+            timing.add(active_engine_name, prof, tts_text, hit, post_start-tts_start, time.monotonic()-post_start)
             ready[item.key] = item_params
             if item.english_text:
                 ref_transcripts[item.key] = item.english_text
@@ -1943,10 +1971,17 @@ def run_generation(
 
         def _spawn_and_run_worker(worker_idx: int) -> None:
             nonlocal skipped_error
-            w_eng = create_engine(engine_name, perf=perf)
-            w_eng.initialize()
-            with state_lock:
-                extra_workers.append(w_eng)
+            w_eng = None
+
+            def worker_engine():
+                nonlocal w_eng
+                if w_eng is None:
+                    w_eng = create_engine(engine_name, perf=perf)
+                    timing.initialize(w_eng, engine_name)
+                    with state_lock:
+                        extra_workers.append(w_eng)
+                return w_eng
+
             try:
                 while True:
                     if should_pause and should_pause():
@@ -1961,7 +1996,7 @@ def run_generation(
                             skipped_error += 1
                         continue
                     try:
-                        _process_one_item(w_eng, engine_name, item, prof, item_params, ref_wav, auto_en)
+                        _process_one_item(worker_engine, engine_name, item, prof, item_params, ref_wav, auto_en)
                     finally:
                         if ref_wav.exists():
                             ref_wav.unlink(missing_ok=True)
@@ -2009,15 +2044,12 @@ def run_generation(
             eng = engines_pool.get(target_engine_name)
             if eng is None:
                 eng = create_engine(target_engine_name, perf=perf)
-                eng.initialize()
+                timing.initialize(eng, target_engine_name)
                 engines_pool[target_engine_name] = eng
             elif not eng.is_initialized():
                 logger.info("Re-initializing %s worker after restart...", target_engine_name)
-                eng.initialize()
+                timing.initialize(eng, target_engine_name)
             return eng
-
-        if pending_items or not recovered:
-            get_active_engine(engine_name)
 
         producer = _ReferenceDecodeProducer(
             [t[0] for t in pending_items],
@@ -2040,8 +2072,8 @@ def run_generation(
                     continue
                 try:
                     active_engine_name = prof.engine or engine_name
-                    eng = get_active_engine(active_engine_name)
-                    _process_one_item(eng, active_engine_name, item, prof, item_params, ref_wav, auto_en)
+                    _process_one_item(lambda: get_active_engine(active_engine_name), active_engine_name,
+                                      item, prof, item_params, ref_wav, auto_en)
                 finally:
                     if ref_wav.exists():
                         ref_wav.unlink(missing_ok=True)
@@ -2097,6 +2129,7 @@ def run_generation(
         "recovered": len(recovered),
         "paused": paused,
         "gpu_workers": num_gpu_workers,
+        "performance": timing.finish(learn=not (paused or skipped_error or failed_pack or recovered)),
     }
 
 
@@ -2185,6 +2218,8 @@ def regenerate_single_file(
     splice_prefix_sec: float | None = None,
     splice_tail_from_sec: float | None = None,
     take_dir: Path | None = None,
+    acting_slot: str | None = None,
+    trim_tail: bool | None = None,
     style_override: str | None = ...,  # type: ignore[assignment]
 ) -> Path:
     """Regenerate one voice file with updated Chinese text, splice, and/or style override."""
@@ -2199,6 +2234,8 @@ def regenerate_single_file(
     engine = _get_engine(active_engine)
 
     item_key = make_voice_key(plugin, voice_type, stem)
+    if acting_slot is None:
+        acting_slot = da.read_json(output_mod_dir / cast.EMOTIONS).get(item_key, "")
     existing_styles = load_style_overrides(output_mod_dir)
     eff_line_style = (
         existing_styles.get(item_key)
@@ -2269,7 +2306,7 @@ def regenerate_single_file(
         )
         eff_ref_text: str | None = (
             None
-            if using_designed
+            if using_designed or prof.acting_refs.get("base") or prof.custom_ref_path or acting_slot
             else _resolve_single_line_english(
                 output_mod_dir,
                 plugin,
@@ -2293,6 +2330,9 @@ def regenerate_single_file(
         eff_cn_anchor = bool(not using_designed and prof.use_cn_anchor and not is_wet_or_fx)
 
         out_wav = wav_dir / f"{stem}.wav"
+        eff_timbre_ref, emo_ref, eff_cloning_mode, eff_ref_text, effective_control, eff_cn_anchor = cast.direct(
+            prof, active_engine, acting_slot, eff_timbre_ref, emo_ref, eff_cloning_mode,
+            eff_ref_text, effective_control, eff_cn_anchor, neutral=eff_line_style == "")
         ok = engine.generate(
             reference_audio=str(eff_timbre_ref),
             text=spoken_text,
@@ -2314,19 +2354,8 @@ def regenerate_single_file(
             raise RuntimeError(f"TTS generation failed ({active_engine}): {detail}")
 
         already_ult_wet = bool(eff_cloning_mode == "ultimate" and ref_spatial.get("is_wet"))
-        if fx_to_apply and fx_to_apply != "none":
-            eff_mix = float(prof.reverb_mix) * (0.72 if already_ult_wet else 1.0)
-            apply_vocal_fx_preset(out_wav, fx_to_apply, intensity=eff_mix, suppress_haas=already_ult_wet)
-        elif prof.spatial_match and not using_designed and ref_spatial.get("is_wet"):
-            restore_reference_spatial_tail(
-                out_wav,
-                ref_wav,
-                voice_type=voice_type,
-                stem=stem,
-                intensity=float(prof.reverb_mix),
-                already_ultimate=already_ult_wet,
-                precomputed_spatial=ref_spatial,
-            )
+        cast.mix_room(prof, out_wav, ref_wav, fx_to_apply, ref_spatial, already_ult_wet,
+                      using_designed, voice_type, stem)
 
         if prof.loudness_match:
             match_loudness_to_reference(out_wav, ref_wav, clamp_dialogue_band=using_designed)
@@ -2345,6 +2374,10 @@ def regenerate_single_file(
             if splice_tail_from_sec is not None
             else tail_splices.get(make_voice_key(plugin, voice_type, stem), 0.0)
         )
+        if trim_tail is None:
+            trim_tail = da.read_json(output_mod_dir/da.TRIMS).get(item_key, False)
+        if trim_tail and not eff_tail_splice:
+            da.trim_silence(out_wav)
         _splice(ref_wav, out_wav, eff_splice, eff_tail_splice)
 
         csv_rows = [{
@@ -2369,6 +2402,12 @@ def regenerate_single_file(
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
     logical_text = cleaned_cn if cleaned_cn and not is_pure_action else new_text
     params = _manifest_params(active_engine, None, prof, eff_line_style, eff_splice, eff_tail_splice)
+    params["inputs"] = speedlog.inputs(output_mod_dir, plugin, voice_type, source_path, prof,
+                                       speedlog.model_id(active_engine), designed_wav)
+    if trim_tail:
+        params["trim_tail"] = True
+    if acting_slot:
+        params["acting"] = [acting_slot, prof.acting_refs[acting_slot]["sha"]]
     if spoken_text != logical_text:
         params["spoken_text"] = spoken_text
     if take_dir is not None:
@@ -2621,6 +2660,9 @@ def audition_voice_profile(
     )
     eff_cn_anchor = bool(not using_designed and profile.use_cn_anchor and not is_wet_or_fx)
 
+    eff_timbre_ref, emo_ref, eff_cloning_mode, aud_ref_text, eff_aud_ctrl, eff_cn_anchor = cast.direct(
+        profile, active_engine, "", eff_timbre_ref, emo_ref, eff_cloning_mode, aud_ref_text,
+        eff_aud_ctrl, eff_cn_anchor)
     ok = eng.generate(
         reference_audio=str(eff_timbre_ref),
         text=spoken,
@@ -2642,19 +2684,8 @@ def audition_voice_profile(
         raise RuntimeError(f"Audition synthesis failed ({active_engine}): {detail}")
 
     already_ult_wet = bool(eff_cloning_mode == "ultimate" and ref_spatial.get("is_wet"))
-    if fx_to_apply and fx_to_apply != "none":
-        eff_mix = float(profile.reverb_mix) * (0.72 if already_ult_wet else 1.0)
-        apply_vocal_fx_preset(gen_wav, fx_to_apply, intensity=eff_mix, suppress_haas=already_ult_wet)
-    elif profile.spatial_match and not using_designed and ref_spatial.get("is_wet"):
-        restore_reference_spatial_tail(
-            gen_wav,
-            orig_wav,
-            voice_type=voice_type,
-            stem=source_path.stem,
-            intensity=float(profile.reverb_mix),
-            already_ultimate=already_ult_wet,
-            precomputed_spatial=ref_spatial,
-        )
+    cast.mix_room(profile, gen_wav, orig_wav, fx_to_apply, ref_spatial, already_ult_wet,
+                  using_designed, voice_type, source_path.stem)
     if profile.loudness_match:
         match_loudness_to_reference(gen_wav, orig_wav, clamp_dialogue_band=using_designed)
 
@@ -2700,6 +2731,7 @@ def inspect_output_qa(
     decode_audio_stats: bool = False,
     transcribe: bool = False,
     asr_device: str = "auto",
+    check_speakers: bool = False,
     progress=None,
     limit: int = 200,
     plugins: list[str] | None = None,
@@ -2872,6 +2904,8 @@ def inspect_output_qa(
     if backfilled_any:
         manifest.save()
 
+    if check_speakers:
+        cast.audit_voices(output_mod_dir, results, progress)
     results.sort(key=lambda r: (-r["suspicion_score"], r["plugin"], r["voice_type"], r["stem"]))
     return results[:limit] if limit > 0 else results
 
@@ -3081,12 +3115,25 @@ def pack_output_archive(
             if extra_src.is_dir() and not plugin_filter and not has_subfilter:
                 shutil.copytree(extra_src, stage.joinpath(*extra_sub), dirs_exist_ok=True)
 
-        compress_folder(stage, str(archive_path))
-        if not archive_path.exists():
-            zip_fallback = archive_path.with_suffix(".zip")
-            if zip_fallback.exists():
-                return zip_fallback
-    return archive_path
+        if not any(p.is_file() for p in stage.rglob("*")):
+            raise ValueError("没有符合筛选条件的语音")
+        with tempfile.TemporaryDirectory(dir=archive_path.parent) as out:
+            packed = Path(out)/archive_path.name
+            compress_folder(stage, str(packed))
+            if not packed.exists():
+                packed = packed.with_suffix(".zip")
+            if packed.suffix.lower() == ".zip":
+                import zipfile
+                with zipfile.ZipFile(packed) as z:
+                    if not z.namelist() or z.testzip() is not None:
+                        raise ValueError("ZIP 校验失败")
+            else:
+                from yakitori_pack import SEVEN_ZIP_EXE
+                import subprocess
+                subprocess.run([str(SEVEN_ZIP_EXE), "t", str(packed)], check=True, capture_output=True)
+            target = archive_path.with_suffix(packed.suffix)
+            packed.replace(target)
+            return target
 
 
 def delete_generated_voice(

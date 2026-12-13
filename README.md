@@ -1,5 +1,23 @@
 # Immersive Chinese Voice
 
+## 本地配音导演 · 4.5
+
+1. 运行 `run_web_ui.bat`，选好 MO2 目录，进入「已生成语音预览」。新批次自动回听本轮成品。旧包点「全量中文转写」，按角色、场景或风险筛选。点异常时间跳转，空格播放，A 原声、B 当前中配、C 第一版候选，上下键换句。隐藏字幕可盲听。
+2. 在「角色参考、音高与混响」中，挑无拼接、台词准确、0.6–16 秒的中配，绑定固定音色及平静、喜悦、愤怒、恐惧或悲伤样本。绑定会立即更新该插件下该角色的配方。VoxCPM 用情绪样本和对应原文进行续写，续写时不读风格指令。IndexTTS2 使用独立情绪提示。仅支持单参考的引擎会改用情绪样本。音高边界只做检查，年龄和音色描述是表演提示。
+3. 「声纹与音高」按插件和角色分组。至少四句才比较声纹，每句与其余句的平均声纹作余弦比较。跳过拼接句。换版、增删台词后重新检查。需本地 IndexTTS2 环境及 CAMPPlus 权重。中文回听需要本地 faster-whisper large-v3-turbo。疑似漏字、专名、长停顿和音色偏移都需要试听确认。
+4. 朗读稿、字幕、全局同音替换和口型拼音单独保存或计算。句首、句尾切点取自原声音轨。仅在勾选缩短候选尾静音时，才会对无句尾拼接且尾静音至少 0.8 秒的台词保留约 0.35 秒尾静音，并在此后生成口型。保存返工稿后可批量出候选，或单句生成 1–3 版。生成候选保留已装语音，采用后可切回历史版本。通过当前版后可按审核状态导出。归档在临时目录校验后替换。
+5. 批量生成默认按台词缓存干声。仅改后期时，合成输入相同的台词可直接重混。跨台词复用需在角色中开启。单句重制、候选和实验室试听始终重新合成。前台预计时间来自本机完整批次，运行时随最近 12–50 句校准。首次运行暂无估算。多进程会增加显存占用，建议先选自动。
+6. 模型权重、`Temp/director` 的解码和推理缓存、`VoicePackStorage` 的参考音色及历史版本均保留在本机。迁移工作区请备份角色库、复核记录及输出目录元数据。复核记录按输出绝对路径隔离。缓存可在停止任务后清理。旧清单缺少的指纹在下次实际生成时补齐。
+
+```powershell
+uv run icv_ctl.py qa --mo2 "<MO2>" --analyse --asr --voiceprint --top 0
+uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" --steps 12 14 16 --workers 1 2 3 --count 36 --asr
+uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" --room-key skyrim.esm/maleuniquemolagbal/da10__00022eed_1
+```
+
+基准在 `Temp/director-bench` 下复制语音包并独立生成。第一条基准指令会实际运行九组推理，需预留显存、磁盘空间及时间。第二条会对同一干声渲染三档混响，最后一档关闭早期反射。仅供试听，不修改游戏目录。
+
+
 [![Release](https://img.shields.io/github/v/release/bensenx/ImmersiveChineseVoice?label=release)](https://github.com/bensenx/ImmersiveChineseVoice/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/bensenx/ImmersiveChineseVoice/total)](https://github.com/bensenx/ImmersiveChineseVoice/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)](https://github.com/bensenx/ImmersiveChineseVoice/releases)

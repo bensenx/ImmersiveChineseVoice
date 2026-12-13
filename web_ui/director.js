@@ -11,6 +11,9 @@ const Director = (() => {
   let rows = [], view = [], current, tracks = [], chosen = 0, page = 0;
   let autorun = false, busy = false, latest = null, wave = [], serial = 0, context, origin;
   const size = 48;
+  const slots = () => ({base:tr("固定音色","Identity"), calm:tr("平静","Calm"), joy:tr("喜悦","Joy"),
+    anger:tr("愤怒","Angry"), fear:tr("恐惧","Afraid"), sad:tr("悲伤","Sad")});
+  const knobs = ["age_note","texture","pitch_min","pitch_max","reverb_mix","adaptive_room","early_echo","reuse_duplicates"];
   const modes = () => ({all:tr("全部","All"),latest:tr("本轮","Latest"),risk:tr("待查异常","Flagged"),
     pending:tr("待复核","Pending"), approved:tr("已通过","Approved"), rework:tr("返工","Rework"),
     splice:tr("原声拼接","Spliced"), takes:tr("有候选","Versions")});
@@ -36,6 +39,7 @@ const Director = (() => {
       <div class="dr-bar">
         <button id="dr-basic" class="btn-secondary">${t("停顿与音质","Timing & quality")}</button>
         <button id="dr-asr" class="btn-secondary">${t("全量中文转写","Transcribe all")}</button>
+        <button id="dr-voices" class="btn-secondary">${t("声纹与音高","Voice consistency")}</button>
         <button id="dr-batch" class="btn-secondary">${t("批量生成返工候选","Render rework queue")}</button>
         <label><input type="checkbox" id="dr-blind"> ${t("隐藏字幕","Hide script")}</label>
         <button id="dr-classic" class="btn-ghost">${t("切换树状列表","Toggle tree")}</button>
@@ -62,8 +66,44 @@ const Director = (() => {
           <div class="dr-bar"><small>${t("点击波形定位 · 空格播放 · A 原声 · B 中配 · C 候选","Seek on waveform · Space play · A original · B dubbed · C take")}</small>
             <button class="btn-secondary" id="dr-apply"></button></div>
           <div id="dr-editor">
+            <details id="dr-roles">
+              <summary>${t("角色参考、音高与混响","References, pitch & room")}</summary>
+              <div class="dr-bar">
+                <select id="dr-slot" aria-label="Reference slot"></select>
+                <button class="btn-secondary" id="dr-bind">${t("绑定当前中配","Bind installed take")}</button>
+                <button class="btn-ghost" id="dr-unbind">${t("解除绑定","Unbind")}</button>
+              </div>
+              <small id="dr-ref"></small>
+              <div class="dr-bar">
+                <input class="text-input" id="dr-age_note" maxlength="80" placeholder="${t("年龄感提示","Age direction")}">
+                <input class="text-input" id="dr-texture" maxlength="80" placeholder="${t("音色质感提示","Texture direction")}">
+              </div>
+              <div class="dr-bar">
+                <label>${t("最低音高","Min Hz")} <input id="dr-pitch_min" type="number" min="0" max="500"></label>
+                <label>${t("最高音高","Max Hz")} <input id="dr-pitch_max" type="number" min="0" max="500"></label>
+                <label>${t("混响","Room")} <input id="dr-reverb_mix" type="number" min="0" max="2" step="0.05"></label>
+              </div>
+              <small>${t("音高以 Hz 为单位，设为 0 则不检查该边界。","Set either pitch bound to 0 to skip that check.")}</small>
+              <div class="dr-bar">
+                <label><input type="checkbox" id="dr-adaptive_room"> ${t("自适应混响","Adaptive room")}</label>
+                <label><input type="checkbox" id="dr-early_echo"> ${t("早期反射","Early reflections")}</label>
+                <label><input type="checkbox" id="dr-reuse_duplicates"> ${t("同角色同参数复用重复台词","Reuse identical lines")}</label>
+                <button class="btn-secondary" id="dr-cast">${t("保存角色设置","Save voice")}</button>
+              </div>
+            </details>
+            <details>
+              <summary>${t("全局读音替换","Pronunciation dictionary")}</summary>
+              <div class="dr-bar">
+                <input id="dr-name" class="text-input" list="dr-names" placeholder="${t("字幕原词","Written form")}">
+                <datalist id="dr-names"></datalist>
+                <input id="dr-reading" class="text-input" placeholder="${t("朗读替换，留空删除","Reading, blank to delete")}">
+                <button id="dr-pronounce" class="btn-secondary">${t("保存读音","Save reading")}</button>
+              </div>
+            </details>
             <label>${t("朗读稿","Spoken script")}<textarea id="dr-text" class="text-area" rows="2"></textarea></label>
-            <div class="dr-bar"><select id="dr-mode" aria-label="Style">
+            <label><input id="dr-trim" type="checkbox"> ${t("缩短候选尾静音至 0.35 秒（仅当静音 ≥ 0.8 秒且未拼接句尾）","Trim candidate tail to 0.35 s if silent ≥ 0.8 s without a suffix")}</label>
+            <div class="dr-bar"><select id="dr-emotion" aria-label="Acting reference"></select>
+              <select id="dr-mode" aria-label="Style">
               <option value="inherit">${t("继承角色语气","Inherit")}</option><option value="neutral">${t("无提示","Neutral")}</option><option value="custom">${t("自定义语气","Custom")}</option></select>
               <input class="text-input" id="dr-style" placeholder="${t("单句表演提示","Delivery notes")}"></div>
             <div class="dr-bar">
@@ -84,6 +124,17 @@ const Director = (() => {
       </div>`;
     $("basic").onclick = () => send("analyse");
     $("asr").onclick = () => send("asr");
+    $("voices").onclick = () => send("voices");
+    $("slot").onchange = showReference;
+    for (const action of ["bind","unbind"]) {
+      $(action).onclick=()=>send(action,[{...request(current),slot:$("slot").value}]);
+    }
+    $("cast").onclick=()=>{
+      const settings=Object.fromEntries(knobs.map(k=>[k,$(k).type==="checkbox"?$(k).checked:$(k).value]));
+      send("cast",[{...request(current),settings}]);
+    };
+    $("name").oninput=()=>$("reading").value=state.profiles?.pronunciation_overrides?.[$("name").value]||"";
+    $("pronounce").onclick=()=>send("pronounce",[{...request(current),name:$("name").value,reading:$("reading").value}]);
     $("batch").onclick = () => send("candidate",rows.filter(r=>r.review==="rework").map(r=>request(r,"rework",r.draft)));
     $("classic").onclick = () => {
       const tree=document.getElementById("dr-tree");
@@ -117,7 +168,7 @@ const Director = (() => {
   }
   function draft(render) {
     const style=$("mode").value==="neutral"?"":$("mode").value==="inherit"?null:$("style").value.trim();
-    const d={style,text:$("text").value.trim(),prefix:Number($("prefix").value),tail:Number($("tail").value)};
+    const d={style,emotion:$("emotion").value,trim_tail:$("trim").checked,text:$("text").value.trim(),prefix:Number($("prefix").value),tail:Number($("tail").value)};
     if (!d.text || ($("mode").value==="custom" && !style) || d.prefix<0 || d.tail<0 || d.tail && d.tail<=d.prefix) {
       $("info").textContent=tr("请检查朗读稿、语气和拼接时间。","Check script, style and cuts.");return;
     }
@@ -140,6 +191,7 @@ const Director = (() => {
       const result=await fetch("/api/director",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({action,entries,mo2_path:root,csv_path:state.config.csv_path,count:+$("count").value})}).then(r=>r.json());
       if (!result.ok) throw Error(result.message);
+      if (["cast","bind","unbind","pronounce"].includes(action)) await loadVoiceProfiles();
       info.textContent=result.errors?.length?result.errors.map(e=>e.key+" · "+e.message).join(" / "):
         tr("处理完成，共 ","Finished · ")+(result.analysed??result.completed.length);
       if (state.config.mo2_path===root && document.getElementById("step-preview").classList.contains("active"))
@@ -175,6 +227,11 @@ const Director = (() => {
     select(view.find(r=>r.key===keep)||view[0]);
   }
   function jump(n){const next=view[view.indexOf(current)+n];if(next)select(next)}
+  function showReference(){
+    const ref=current.cast?.acting_refs?.[$("slot").value];
+    $("ref").textContent=ref?[ref.key,ref.text,ref.pitch && ref.pitch+" Hz"].filter(Boolean).join(" · "):tr("未绑定","Unbound");
+    $("unbind").disabled=!ref;
+  }
   function select(r){
     current=r; page=r?Math.floor(view.indexOf(r)/size):0;
     $("audio").pause();$("detail").hidden=!r;list();if(!r)return;
@@ -187,7 +244,24 @@ const Director = (() => {
     const lines=[[tr("游戏字幕","Subtitle"),r.subtitle],[tr("英文","English"),r.english_text],
       [tr("实际朗读","Spoken"),r.spoken_text],[tr("机器回听","ASR"),r.asr_text||r.asr_error]]
       .filter(x=>x[1]).map(([s,t])=>make("p",s+"　"+t));
+    const stats = [r.pitch_hz && r.pitch_hz+" Hz", r.speaker_similarity!=null &&
+      tr("同角色余弦相似度 ","Within-voice cosine ")+r.speaker_similarity,
+      r.speaker_similarity!=null && r.gen_duration>0 && r.gen_duration<1.1 && tr("短句声纹置信度低，建议与长句对听","Short sample · compare with a longer line"),
+      r.speaker_skip && tr("跳过声纹检查 · ","Voice check skipped · ")+r.speaker_skip].filter(Boolean);
+    if(stats.length)lines.push(make("p",stats.join("　")));
     $("script").replaceChildren(...lines);
+    const refs=r.cast?.acting_refs||{}, slot=$("slot").value;
+    $("slot").replaceChildren(...Object.entries(slots()).map(([k,title])=>new Option(title+(refs[k]?" ✓":""),k)));
+    $("slot").value=slot||"base"; showReference();
+    $("emotion").replaceChildren(new Option(tr("默认表演","Default acting"),""),
+      ...Object.entries(slots()).filter(([k])=>k!=="base"&&refs[k]).map(([k,title])=>new Option(title,k)));
+    $("emotion").value=r.draft?.emotion??r.emotion??"";
+    $("trim").checked=!!(r.draft?.trim_tail??r.trim_tail);
+    for(const k of knobs){
+      const el=$(k),v=r.cast?.[k];
+      if(el.type==="checkbox")el.checked=!!v;else el.value=v??"";
+    }
+    $("names").replaceChildren(...Object.keys(state.profiles?.pronunciation_overrides||{}).map(k=>new Option(k,k)));
     const d=r.draft||{text:r.chinese_text,style:r.style_override,prefix:r.splice_prefix_sec,tail:r.splice_tail_from_sec};
     for(const k of ["text","style","prefix","tail"]) $(k).value=d[k]??"";
     $("mode").value=d.style==null?"inherit":d.style===""?"neutral":"custom";
@@ -239,6 +313,9 @@ const Director = (() => {
   function load(items){
     if(!$("body")||origin!==state.config.mo2_path){origin=state.config.mo2_path;setup();current=null}
     rows=items;
+    if(!state.profiles?.pronunciation_overrides)loadVoiceProfiles().then(()=>{
+      $("names").replaceChildren(...Object.keys(state.profiles?.pronunciation_overrides||{}).map(k=>new Option(k,k)));
+    });
     const mode=autorun?"latest":$("filter").value;
     $("filter").replaceChildren(...Object.entries(modes()).filter(([m])=>m!=="latest"||latest)
       .map(([m,title])=>new Option(title+" · "+rows.filter(r=>match(r,m)).length,m)));

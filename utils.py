@@ -341,7 +341,7 @@ def run_runalip(csv_rows, src_voice_root, label="default"):
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding='utf-8', cwd=str(output_base),
+            text=True, encoding='utf-8', errors='replace', cwd=str(output_base),
         )
 
         try:
@@ -582,6 +582,9 @@ class GenerationManifest:
             # grounds for regenerating work that is already on disk.
             recorded = entry.get("params")
             wanted = self._normalize_params(params)
+            if recorded is not None and wanted is not None and "inputs" not in recorded:
+                # Old entries have no source/model fingerprint. Upgrade on the next real edit.
+                wanted.pop("inputs", None)
             if recorded is not None and wanted is not None and recorded != wanted:
                 return True
         else:

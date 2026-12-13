@@ -27,6 +27,8 @@ CORE_FILES = (
     "voice_profiles.py",
     "director_audio.py",
     "director_review.py",
+    "director_cast.py",
+    "director_perf.py",
     "voice_studio.py",
     "comparison_page.py",
     "audio_fx.py",
@@ -57,6 +59,9 @@ CORE_DIRS = (
 )
 
 ENGINE_ADAPTER_FILES = (
+    "scripts/eval_audio.py",
+    "scripts/campplus_worker.py",
+    "scripts/benchmark_director.py",
     "voxcpm/worker.py",
     "voxcpm/requirements.txt",
     "voxcpm/setup_env.bat",
@@ -267,7 +272,7 @@ def build_archives(stage_dir: Path, base_name: str, out_dir: Path) -> list[Path]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build GitHub or Baidu Netdisk release packages")
     parser.add_argument("--target", choices=["github", "netdisk"], default="github")
-    parser.add_argument("--version", default="v4.1.0")
+    parser.add_argument("--version", default="v4.5.0")
     parser.add_argument("--stage-only", action="store_true", help="Stage and verify without compressing")
     parser.add_argument("--allow-missing-binaries", action="store_true")
     args = parser.parse_args(argv)

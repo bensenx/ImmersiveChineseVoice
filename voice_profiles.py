@@ -32,6 +32,14 @@ class VoiceProfile:
     use_line_emotion: bool = True    # on IndexTTS2 + voice_bank: pass line audio as emo prompt
     emotion_alpha: float = 0.75
     emo_vector: list[float] | None = None
+    reuse_duplicates: bool = False
+    acting_refs: dict[str, dict] = field(default_factory=dict)
+    age_note: str = ""
+    texture: str = ""
+    pitch_min: float = 0
+    pitch_max: float = 0
+    adaptive_room: bool = False
+    early_echo: bool = True
     control: str = ""                # natural-language delivery style for VoxCPM2/CosyVoice3/IndexTTS2
     cfg_value: float = 2.1           # VoxCPM2 CFG guidance scale (1.0 - 3.5)
     inference_timesteps: int = 8     # VoxCPM2 diffusion steps (4 - 25)
@@ -70,6 +78,14 @@ class VoiceProfile:
             sig["cloning_mode"] = self.cloning_mode
         if self.custom_bank_stems:
             sig["bank_stems"] = ",".join(sorted(self.custom_bank_stems))
+        if self.age_note or self.texture:
+            sig["identity"] = [self.age_note, self.texture]
+        if self.acting_refs.get("base"):
+            sig["base_sha"] = self.acting_refs["base"]["sha"]
+        if self.adaptive_room:
+            sig["adaptive_room"] = True
+        if not self.early_echo:
+            sig["early_echo"] = False
         if self.control:
             sig["control"] = self.control
         if self.emo_vector is not None:
@@ -137,7 +153,8 @@ class VoiceProfileStore:
             "profiles": {k: v.to_dict() for k, v in sorted(self.profiles.items())},
             "pronunciation_overrides": self.pronunciation_overrides,
         }
-        self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        from director_audio import save_json
+        save_json(self.path, payload)
 
     def resolve(self, plugin: str, voice_type: str) -> VoiceProfile:
         exact = self.profiles.get(profile_key(plugin, voice_type))

@@ -18,6 +18,11 @@
 .dr-row>* {display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;line-height:1.6}
 #dr-info,.dr-row small,#dr-key,#dr-script,#dr-root small {color:var(--text-2);line-height:1.65;overflow-wrap:anywhere}
 #dr-script p {margin:5px 0}
+#dr-editor details {border-top:1px solid var(--border);padding:8px 0}
+#dr-editor summary {font-weight:600;color:var(--accent);cursor:pointer}
+#dr-editor .dr-bar input.text-input {flex:1 1 155px;min-width:110px}
+#dr-editor details input[type=number] {width:80px}
+#dr-ref {display:block;max-width:100%;overflow-wrap:anywhere}
 #dr-root .dr-row b,#dr-key {font-family:Consolas,monospace}
 #dr-speaker {font-size:17px;overflow-wrap:anywhere}
 #dr-next {margin-left:-6px}

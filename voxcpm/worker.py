@@ -142,6 +142,7 @@ def main() -> None:
         anchor_control: str,
         cfg_value: float,
         timesteps: int,
+        acting_wav: str | None = None,
     ) -> dict:
         stat = os.stat(ref_audio)
         cache_key = (
@@ -152,6 +153,8 @@ def main() -> None:
             bool(denoise),
             bool(use_cn_anchor),
             anchor_control if use_cn_anchor else "",
+            cfg_value if use_cn_anchor else None, timesteps if use_cn_anchor else None,
+            (acting_wav, os.stat(acting_wav).st_mtime_ns) if acting_wav else None,
         )
         if cache_key in prompt_cache_lru:
             prompt_cache_lru.move_to_end(cache_key)
@@ -179,7 +182,7 @@ def main() -> None:
             if prompt_text:
                 cache = model.tts_model.build_prompt_cache(
                     prompt_text=prompt_text,
-                    prompt_wav_path=actual_ref,
+                    prompt_wav_path=acting_wav or actual_ref,
                     reference_wav_path=actual_ref,
                     trim_silence_vad=False,
                 )
@@ -374,6 +377,7 @@ def main() -> None:
                     denoise=denoise,
                     use_cn_anchor=effective_anchor,
                     anchor_control="",
+                    acting_wav=req.get("acting_wav"),
                     cfg_value=cfg_value,
                     timesteps=timesteps,
                 )

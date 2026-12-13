@@ -8,6 +8,8 @@ import threading
 from uuid import uuid4
 
 import director_audio as da
+import director_cast as cast
+from voice_profiles import VoiceProfile, VoiceProfileStore
 import mo2_pipeline as pipe
 from utils import PROJECT_ROOT, make_voice_key
 
@@ -16,7 +18,7 @@ LIBRARY = PROJECT_ROOT / "VoicePackStorage" / "reviews"
 LOCK = threading.Lock()
 STATUS = ("pending", "approved", "rework")
 OVERRIDES = (pipe.TEXT_OVERRIDES_FILENAME, pipe.STYLE_OVERRIDES_FILENAME,
-             pipe.SPLICE_OVERRIDES_FILENAME, pipe.SPLICE_TAIL_OVERRIDES_FILENAME)
+             pipe.SPLICE_OVERRIDES_FILENAME, pipe.SPLICE_TAIL_OVERRIDES_FILENAME, cast.EMOTIONS, da.TRIMS)
 
 
 def library(root):
@@ -113,8 +115,11 @@ def _take(root, key, current, directory, draft, engine):
     pipe.regenerate_single_file(
         stem=stem, voice_type=vt, plugin=plugin, source_path=Path(src), new_text=text,
         output_mod_dir=root, engine_name=engine, style_override=style, splice_prefix_sec=pre,
-        splice_tail_from_sec=tail, take_dir=tmp)
-    info.update(text=text, overrides=dict(zip(OVERRIDES, [text, style, pre or None, tail or None])),
+        splice_tail_from_sec=tail, take_dir=tmp, acting_slot=draft.get("emotion", ""),
+        trim_tail=bool(draft.get("trim_tail")) and not tail)
+    info.update(text=text, overrides=dict(zip(OVERRIDES, [text, style, pre or None, tail or None,
+                                                        draft.get("emotion") or None,
+                                                        True if draft.get("trim_tail") and not tail else None])),
                 manifest=da.read_json(tmp/"entry.json"))
     _finish(tmp, info)
     return info["id"]
@@ -125,8 +130,39 @@ def _identity(row):
                       row["splice_tail_from_sec"]])
 
 
+def _edit_profile(root, row, current, action, entry):
+    store = VoiceProfileStore.load(root)
+    plugin, vt = row["plugin"], row["voice_type"]
+    profile = VoiceProfile.from_dict(store.resolve(plugin, vt).to_dict())
+    if action == "bind":
+        cast.capture(profile, entry["slot"], row, current)
+    elif action == "unbind":
+        slot = entry["slot"]
+        if slot not in cast.SLOTS:
+            raise ValueError("无效参考")
+        profile.acting_refs.pop(slot, None)
+    elif action == "cast":
+        cast.configure(profile, entry["settings"])
+    elif action == "pronounce":
+        name = entry["name"].strip()
+        reading = entry["reading"].strip()
+        if not name or len(name) > 80 or len(reading) > 120:
+            raise ValueError("请检查专名或朗读替换")
+        if reading:
+            store.pronunciation_overrides[name] = reading
+        else:
+            store.pronunciation_overrides.pop(name, None)
+        store.save()
+        return
+    store.set_profile(plugin, vt, profile)
+    store.save()
+
+
 def enrich(root, rows):
     base = library(root)
+    profiles = VoiceProfileStore.load(root)
+    emotions = da.read_json(root/cast.EMOTIONS)
+    trims = da.read_json(root/da.TRIMS)
     for row in rows:
         key = row["key"]
         directory = base / da.digest(key)
@@ -134,6 +170,10 @@ def enrich(root, rows):
         row["revision"] = _identity(row)
         if state.get("revision") != row["revision"]:
             state = {}
+        prof = profiles.resolve(row["plugin"], row["voice_type"])
+        row["cast"] = {k: getattr(prof, k) for k in (*cast.CONTROLS, "acting_refs")}
+        row["emotion"] = emotions.get(key, "")
+        row["trim_tail"] = bool(trims.get(key))
         row["review"] = state.get("review", "pending")
         row["draft"] = state.get("draft")
         row["takes"] = sorted(
@@ -142,13 +182,28 @@ def enrich(root, rows):
         cache = da.read_json(directory/"quality.json")
         if cache.get("revision") == row["revision"] and not row.get("timing"):
             row.update(cache["analysis"])
+        timbre = da.read_json(directory/"timbre.json")
+        if timbre.get("revision") == row["revision"]:
+            row.update(timbre["data"])
+            cast.flag_pitch(row, prof)
+            if timbre["drift"] and "speaker_drift" not in row["flags"]:
+                row["flags"].append("speaker_drift")
+                row["suspicion_score"] += cast.drift_weight(row)
     return sorted(rows, key=lambda r: -r["suspicion_score"])
 
 
 def scan(root, mode, keys=None, progress=None, csv=None):
     rows = pipe.inspect_output_qa(
-        root, csv_path=csv, limit=0, allowed_keys=keys, decode_audio_stats=True,
-        transcribe=mode == "asr", progress=progress)
+        root, csv_path=csv, limit=0, allowed_keys=keys, decode_audio_stats=mode != "voices",
+        transcribe=mode == "asr", progress=progress if mode != "voices" else None)
+    if mode == "voices":
+        cast.audit_voices(root, rows, progress)
+        for row in rows:
+            path = library(root) / da.digest(row["key"]) / "timbre.json"
+            fields = ("pitch_hz", "speaker_similarity", "speaker_skip")
+            da.save_json(path, dict(revision=_identity(row), drift="speaker_drift" in row["flags"],
+                                    data={k: row[k] for k in fields if k in row}))
+        return rows
     for row in rows:
         path = library(root) / da.digest(row["key"]) / "quality.json"
         existing = da.read_json(path)
@@ -166,10 +221,11 @@ def perform(root, payload, engine, progress=None):
     root = Path(root).resolve()
     action = payload["action"]
     entries = payload.get("entries", [])
-    if action in ("asr", "analyse"):
+    if action in ("asr", "analyse", "voices"):
         selected = {e["key"] for e in entries} if entries else None
         return {"analysed": len(scan(root, action, selected, progress, payload.get("csv_path")))}
-    if action not in ("review", "candidate", "switch") or not entries:
+    profile_ops = ("bind", "unbind", "cast", "pronounce")
+    if action not in ("review", "candidate", "switch", *profile_ops) or not entries:
         raise ValueError("无效的导演操作")
     index = _index(root)
     selected = {e["key"] for e in entries}
@@ -195,7 +251,9 @@ def perform(root, payload, engine, progress=None):
                 for _ in range(count):
                     _take(root, key, current, directory, draft, engine)
                 status = "rework"
-            if action == "switch":
+            if action in profile_ops:
+                _edit_profile(root, row, current, action, entry)
+            elif action == "switch":
                 _switch(root, key, current, directory, entry["take"])
                 (directory/"review.json").unlink(missing_ok=True)
             else:

@@ -379,6 +379,7 @@ async function loadConfig() {
   document.getElementById("csv-path").value = state.config.csv_path || "";
   const eng = state.config.tts_engine || "voxcpm";
   document.getElementById("tts-engine").value = eng;
+  document.getElementById("gpu-workers").value = String(state.config.perf?.gpu_workers || 0);
   syncEngineCardsVisual(eng);
   checkResumeOnMo2PathReady();
 }
@@ -388,6 +389,7 @@ async function saveConfig() {
     mo2_path: document.getElementById("mo2-path").value.trim(),
     csv_path: document.getElementById("csv-path").value.trim(),
     tts_engine: document.getElementById("tts-engine").value,
+    perf: {...(state.config.perf || {}),gpu_workers:Number(document.getElementById("gpu-workers").value)},
     language: CURRENT_LANG,
   };
   state.config = body;
@@ -517,6 +519,7 @@ document.querySelectorAll("#engine-cards .engine-card").forEach(card => {
   });
 });
 
+document.getElementById("gpu-workers").addEventListener("change", saveConfig);
 document.getElementById("tts-engine").addEventListener("change", async (e) => {
   syncEngineCardsVisual(e.target.value);
   await saveConfig();
@@ -866,7 +869,9 @@ function updateGroupStats(group) {
   }
 }
 
+let estimateSerial = 0;
 function updateModOverviewKpis() {
+  const seq = ++estimateSerial;
   const totalMods =
     state.selectedLoose.size +
     state.selectedBsa.size +
@@ -893,13 +898,16 @@ function updateModOverviewKpis() {
     if (estVoices <= 0) {
       etaEl.textContent = "—";
     } else {
-      const vramMb = (state.lastDoctor && state.lastDoctor.gpu && state.lastDoctor.gpu.vram_total_mb) || 8192;
-      const eng = state.config.tts_engine || "voxcpm";
-      let lpm = eng === "cosyvoice3" ? 28 : (eng === "indextts2" ? 18 : 14);
-      if (eng === "voxcpm" && vramMb >= 24000 && estVoices >= 24) lpm = 30;
-      else if (eng === "voxcpm" && vramMb >= 15000 && estVoices >= 12) lpm = 22;
-      const mins = Math.max(1, Math.ceil(estVoices / lpm));
-      etaEl.textContent = mins >= 60 ? `~${(mins / 60).toFixed(1)}h` : `~${mins} min`;
+      etaEl.textContent = CURRENT_LANG==="zh"?"待实测":"Learning";
+      clearTimeout(state.estimateTimer);
+      state.estimateTimer=setTimeout(async()=>{
+        try{
+          const res=await fetch("/api/estimate?count="+estVoices).then(r=>r.json());
+          if(seq!==estimateSerial || !res.seconds)return;
+          const mins=Math.max(1,Math.ceil(res.seconds/60));
+          etaEl.textContent=mins>=60?"~"+(mins/60).toFixed(1)+"h":"~"+mins+" min";
+        }catch{}
+      },200);
     }
   }
 }
@@ -1448,6 +1456,7 @@ function readVoiceLabForm() {
   const refMode = document.getElementById("vl-ref-mode").value;
   const designedSel = document.getElementById("vl-designed-select");
   return {
+    ...(state.voiceLabBase || {}),
     engine: document.getElementById("vl-engine").value,
     reference_mode: refMode,
     designed_voice_id: (refMode === "designed" && designedSel) ? (designedSel.value || "") : "",
@@ -1469,6 +1478,7 @@ function readVoiceLabForm() {
 }
 
 function applyProfileToVoiceLabForm(prof) {
+  state.voiceLabBase = {...prof};
   document.getElementById("vl-ref-mode").value = prof.reference_mode || "auto";
   const designedSel = document.getElementById("vl-designed-select");
   if (designedSel && prof.designed_voice_id) {
@@ -2895,6 +2905,7 @@ document.getElementById("btn-studio-run").addEventListener("click", async () => 
 // ---------- Step 4: Start & Processing ----------
 function resetProgressUI() {
   document.getElementById("process-log").innerHTML = "";
+  document.getElementById("verified-count").textContent = "";
   document.getElementById("progress-fill").style.width = "0%";
   document.getElementById("progress-bar").value = 0;
   document.getElementById("progress-percent-big").textContent = "0.0%";
@@ -3007,15 +3018,27 @@ function renderComplete(payload) {
   const { generated, skipped_error, skipped_existing, recovered, output_dir } = payload;
   let html = `<p>${t("step5.summary", { generated, skippedError: skipped_error })}</p>`;
   if (skipped_existing) html += `<p>${t("step5.skipped_existing", { n: skipped_existing })}</p>`;
+  const perf = payload.performance;
+  if (perf) html += "<p>"+(CURRENT_LANG==="zh"?"干声复用 ":"Dry hits ")+perf.dry_hits+
+    " · TTS × "+perf.tts_calls+" · "+perf.wall_seconds+" s"+
+    (perf.tts_p95!=null?" · P95 "+perf.tts_p95+" s":"")+"</p>";
   if (recovered) html += `<p>${t("step5.recovered", { n: recovered })}</p>`;
   html += `<p>${t("step5.output", { outputDir: escapeHtml(output_dir || "") })}</p>`;
   document.getElementById("complete-summary").innerHTML = html;
 }
 
-socket.on("work_planned", ({ total, todo, skipped_existing, engine }) => {
+socket.on("verified", ({done,total})=>{
+  const label=document.getElementById("verified-count");
+  if(label)label.textContent=(CURRENT_LANG==="zh"?"已封装校验 ":"Verified ")+done+" / "+total;
+});
+
+socket.on("work_planned", ({ total, todo, skipped_existing, engine, gpu_workers, eta_display }) => {
+  document.getElementById("kpi-proc-eta").textContent=eta_display||"—";
   const log = document.getElementById("process-log");
   const line = document.createElement("div");
-  line.textContent = t("step4.plan_line", { engine, todo, total, skipped: skipped_existing });
+  line.textContent = t("step4.plan_line", { engine, todo, total, skipped: skipped_existing })+" · GPU × "+gpu_workers;
+  document.getElementById("verified-count").textContent =
+    (CURRENT_LANG==="zh"?"已封装校验 ":"Verified ")+(total-todo)+" / "+total;
   log.appendChild(line);
 });
 

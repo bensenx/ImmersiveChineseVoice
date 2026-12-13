@@ -19,7 +19,8 @@ def format_seconds(seconds: float) -> str:
 class ProgressTracker:
     """Emits per-file progress with rolling-window ETA estimation."""
 
-    def __init__(self, total: int, window_size: int = 50):
+    def __init__(self, total: int, window_size: int = 50, *, prior_seconds: float | None = None):
+        self._prior = prior_seconds / total if total and prior_seconds else None
         self.total = total
         self.current = 0
         self.window_size = window_size
@@ -47,13 +48,14 @@ class ProgressTracker:
         elapsed = now - self._start_time
         percent = (self.current / self.total * 100) if self.total else 0.0
 
-        eta_seconds: float | None = None
+        eta_seconds = self._prior * (self.total-self.current) if self._prior else None
         files_per_minute: float | None = None
         if self._recent_intervals:
             avg_interval = sum(self._recent_intervals) / len(self._recent_intervals)
             if avg_interval > 0:
                 remaining = self.total - self.current
-                eta_seconds = avg_interval * remaining
+                weight = min(1., len(self._recent_intervals)/12) if self._prior else 1.
+                eta_seconds = (avg_interval*weight + (self._prior or 0)*(1-weight)) * remaining
                 files_per_minute = 60.0 / avg_interval
 
         return {
