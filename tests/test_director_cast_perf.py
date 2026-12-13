@@ -148,6 +148,26 @@ def test_benchmark_calibration(tmp_path, monkeypatch):
     assert t.snapshot()["eta_seconds"] == 18
 
 
+def test_portable_benchmark(tmp_path, sandbox, mock_log, stub_external_tools):
+    from scripts.benchmark_report import build
+    import shutil
+
+    pack = sandbox.output_mod_dir
+    pipe.run_generation(work(sandbox)[:1], pack, engine_name="mock")
+    run = tmp_path/"run"
+    shutil.copytree(pack/"sound", run/"snapshot"/"sound")
+    shutil.copytree(pack/"sound", run/"w1-s12"/"sound")
+    row = pipe.inspect_output_qa(pack)[0]
+    row["asr_text"] = "</script>测试"
+    da.save_json(run/"results.json", [dict(workers=1, steps=12, count=1, lines_per_minute=7)])
+    da.save_json(run/"w1-s12"/"qa-None.json", [row])
+    html = build(run, tmp_path/"report")
+    source = html.read_text(encoding="utf8")
+    assert "__BENCHMARK__" not in source and "</script>测试" not in source
+    assert str(pack) not in source
+    assert len(list((html.parent/"audio").glob("*.wav"))) == 1
+
+
 def test_reviewed_tail_and_short_sample(tmp_path):
     path = tone(tmp_path/"trim.wav")
     assert not da.trim_silence(path)

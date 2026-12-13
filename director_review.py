@@ -182,6 +182,7 @@ def enrich(root, rows):
         cache = da.read_json(directory/"quality.json")
         if cache.get("revision") == row["revision"] and not row.get("timing"):
             row.update(cache["analysis"])
+            da.refresh_ending(row)
         timbre = da.read_json(directory/"timbre.json")
         if timbre.get("revision") == row["revision"]:
             row.update(timbre["data"])

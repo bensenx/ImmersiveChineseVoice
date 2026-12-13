@@ -62,6 +62,8 @@ ENGINE_ADAPTER_FILES = (
     "scripts/eval_audio.py",
     "scripts/campplus_worker.py",
     "scripts/benchmark_director.py",
+    "scripts/benchmark_report.py",
+    "scripts/benchmark_report.html",
     "voxcpm/worker.py",
     "voxcpm/requirements.txt",
     "voxcpm/setup_env.bat",

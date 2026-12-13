@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>配音实测 · 交叉试听</title>
+<style>
+*{box-sizing:border-box}
+:root{font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;color:#183332;background:#f5f5ef;--teal:#04685e;--dim:#556963;--border:#dce3d9}
+body{margin:0}
+main,header{max-width:1260px;padding:0 32px;margin:auto}
+header{padding-top:30px;display:flex;align-items:center;justify-content:space-between;gap:20px}
+header b{letter-spacing:2px;font-size:12px;color:var(--teal)}
+h1,h2,p{margin:0}
+h1{font-size:30px;letter-spacing:1px}
+h2{font-size:18px}
+small,p,footer{color:var(--dim);font-size:13px}
+main{padding-top:20px;padding-bottom:40px}
+.grid{display:grid;grid-template-columns:minmax(530px,1.18fr) minmax(400px,1fr);gap:18px;align-items:start}
+section{background:#fff;border:1px solid var(--border);padding:22px;border-radius:16px;min-width:0}
+section>p{margin:4px 0 14px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.between{justify-content:space-between}
+button,select{padding:7px 12px;font:inherit;color:inherit;background:#fff;border:1px solid #cedbd1;border-radius:8px;cursor:pointer;max-width:100%}
+button:hover{border-color:var(--teal);background:#edf7f4}
+button.on{background:var(--teal);color:#fff}
+label{color:var(--dim);font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+th{font-weight:500;color:var(--dim);text-align:right;white-space:nowrap}
+td,th{padding:9px 5px;border-bottom:1px solid #e9eee9;text-align:right}
+td:first-child,th:first-child{text-align:left}
+td button{padding:3px 8px;font-weight:600}
+tr.active{background:#ecf8f5}
+td.rate{width:27%;font-weight:bold}
+.rate div{position:relative;isolation:isolate;padding-right:4px}
+.rate i{display:block;position:absolute;z-index:-1;top:0;bottom:0;background:#bee6db;border-left:3px solid var(--teal);border-radius:3px}
+#pick{width:100%;margin-bottom:9px}
+#counter{margin-left:auto;color:var(--teal);font-size:13px;font-weight:bold}
+#speaker{font:12px/1.5 Consolas,monospace;color:var(--dim);overflow-wrap:anywhere}
+.score{color:#99511e;font-weight:650}
+#sentence{font-size:20px;font-weight:600;line-height:1.6;min-height:96px;margin-top:12px}
+#takes{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px}
+#takes button{padding:7px 0;font-size:13px;white-space:nowrap}
+audio{width:100%;height:42px;margin:8px 0}
+#heard{min-height:64px;font-size:14px}
+#details{font-size:13px;color:var(--teal);min-height:26px}
+#mix{margin-top:18px}
+#mixes{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.mix{background:#f5f7f4;border-radius:10px;padding:12px 15px}
+.mix strong{font-size:17px;color:var(--teal);margin-right:10px}
+footer{margin-top:16px}
+.scroll{overflow-x:auto}
+#legend{margin-top:15px}
+@media(max-width:1030px){.grid{grid-template-columns:1fr}#player{grid-row:1}#sentence{min-height:0;margin-bottom:15px}}
+@media(max-width:640px){main,header{padding-left:12px;padding-right:12px}header{display:block;padding-top:16px}h1{font-size:25px}section{padding:14px}#mixes{grid-template-columns:1fr}table{min-width:492px}#takes button{font-size:12px}#sentence{font-size:18px}}
+</style>
+</head>
+<body>
+<header><div><b>MANDARIN BORN　/　VOXCPM 2</b><h1>同句配音交叉试听</h1></div><p id="overview"></p></header>
+<main>
+<div class="grid">
+<section>
+<h2>本机批次表现</h2>
+<p>按生成与封装速度排序。点击配置名，在右侧试听同一句。</p>
+<div class="scroll"><table>
+<thead><tr><th>进程 × 步数</th><th>句 / 分</th><th>首句 s</th><th>P95 s</th><th>显存 GiB</th><th>转写提示</th></tr></thead>
+<tbody id="results"></tbody>
+</table></div>
+<p id="legend">首句含模型加载。P95 统计逐句推理耗时，不计模型启动。显存为整卡采样峰值。转写提示按句计数，包含专名与音节差异，需听原句确认。</p>
+</section>
+<section id="player">
+<div class="bar between"><h2>逐句复核</h2><label><input id="flagged" type="checkbox"> 仅看有提示的句子</label>
+<label><input id="blind" type="checkbox"> 隐藏字幕</label></div>
+<select id="pick" aria-label="选择台词"></select>
+<div class="bar"><button id="prev">↑ 上一句</button><button id="next">↓ 下一句</button><span id="counter"></span></div>
+<div id="speaker"></div><div id="sentence"></div>
+<div id="takes"></div>
+<audio id="audio" controls preload="metadata"></audio>
+<div id="details"></div><p id="heard"></p>
+<small>空格播放或暂停，A 听原包，B 听所选配置。标点、同音字和繁简差异请结合音频判断。</small>
+</section>
+</div>
+<section id="mix" hidden><h2>同一条干声的混响对照</h2>
+<p>三版共用一次合成。前两版改变混响强度，第三版还关闭了早期反射。尾静音以 20 毫秒窗口测量。</p>
+<div id="mixes"></div>
+</section>
+<footer>离线试听 · 模型每组各生成一次。随机表演会影响音色和发音，复听结果只代表本次样本。音频文件保存在同级 audio 文件夹中。</footer>
+</main>
+<script type="application/json" id="payload">__BENCHMARK__</script>
+<script>
+const data=JSON.parse(document.getElementById("payload").textContent);
+const $=id=>document.getElementById(id);
+const make=(tag,t)=>{const el=document.createElement(tag);el.textContent=t;return el};
+const fmt=(n,d=1)=>n==null?"—":n.toFixed(d);
+const name=g=>g.workers+" × "+g.steps;
+const groups=data.groups.sort((a,b)=>b.lines_per_minute-a.lines_per_minute);
+const label={late_onset:"起音晚",long_pause:"停顿长",long_tail:"长尾",possible_omission:"疑似漏字",possible_insertion:"疑似多字",asr_mismatch:"转写差异",repeated_ending:"疑似尾音重复",asr_loop:"转写循环"};
+const show=f=>label[f]||f.replace("name_check:","专名 · ");
+const count=v=>v.slice(1).filter(t=>t.flags.length).length;
+let view=[],index=0,option=groups[0].name,last=option;
+$("overview").textContent=data.voices.length+" 句  /  "+groups.length+" 组  /  "+groups.reduce((n,g)=>n+g.count,0)+" 条新配音";
+for(const g of groups){
+  const tr=document.createElement("tr"),key=make("button",name(g)),td=make("td","");
+  tr.dataset.name=g.name;key.onclick=()=>choose(g.name,true);td.append(key);
+  const rate=make("td",""),bar=make("div",fmt(g.lines_per_minute,2)),fill=make("i","");
+  fill.style.width=g.lines_per_minute/groups[0].lines_per_minute*100+"%";bar.append(fill);rate.className="rate";rate.append(bar);
+  tr.append(td,rate,make("td",fmt(g.first_seconds)),make("td",fmt(g.tts_p95)),
+    make("td",g.peak_total_gpu_mib?fmt(g.peak_total_gpu_mib/1024):"—"),make("td",g.flagged+" / "+g.count));
+  $("results").append(tr)
+}
+for(const g of [{name:"original"},...groups]){
+  const button=make("button",g.name==="original"?"原包":name(g));
+  button.dataset.name=g.name;button.onclick=()=>choose(g.name,true);$("takes").append(button)
+}
+function choose(id,play=false){
+  const v=view[index];if(!v)return;
+  const clip=v.find(t=>t.name===id);
+  option=id;if(id!=="original")last=id;
+  for(const tr of $("results").children)tr.classList.toggle("active",tr.dataset.name===id);
+  for(const btn of $("takes").children)btn.classList.toggle("on",btn.dataset.name===id);
+  $("audio").src=clip.url;
+  $("details").textContent=clip.flags?(fmt(clip.secs,2)+" 秒　"+(clip.flags.map(show).join(" / ")||"未触发检查提示")):"原包中配";
+  $("details").classList.toggle("score",!!clip.flags?.length);
+  $("heard").textContent=clip.heard?"转写　"+clip.heard:"";
+  if(play)$("audio").play().catch(()=>{});
+}
+function go(n){
+  if(!view.length)return;
+  index=(n+view.length)%view.length;
+  const v=view[index][0];$("pick").value=String(index);
+  $("counter").textContent=(index+1)+" / "+view.length;
+  $("speaker").textContent=v.actor+" / "+v.stem;
+  $("sentence").textContent=v.text;choose(option);
+}
+function list(){
+  const keep=view[index];
+  view=data.voices.filter(v=>!$("flagged").checked||count(v)).sort((a,b)=>count(b)-count(a));
+  $("pick").replaceChildren(...view.map((v,i)=>new Option(v[0].actor+" · "+($("blind").checked?v[0].stem:v[0].text.slice(0,20)),i)));
+  for(const k of ["sentence","details","heard"])$(k).hidden=$("blind").checked;
+  go(Math.max(0,view.indexOf(keep)))
+}
+$("flagged").disabled=!data.voices.some(count);
+$("pick").onchange=()=>go(+$("pick").value);
+$("prev").onclick=()=>go(index-1);$("next").onclick=()=>go(index+1);
+$("flagged").onchange=list;$("blind").onchange=list;
+document.onkeydown=e=>{
+ if(e.target.matches("input,select,audio")||(e.target.matches("button")&&e.key===" ")||e.ctrlKey||e.altKey||e.metaKey)return;
+ const f={a:()=>choose("original",true),b:()=>choose(last,true),arrowup:()=>go(index-1),arrowdown:()=>go(index+1),
+   " ":()=>$("audio").paused?$("audio").play():$("audio").pause()}[e.key.toLowerCase()];
+ if(f){e.preventDefault();f()}
+};
+for(const m of data.mixes){
+  $("mix").hidden=false;const box=make("div",""),audio=document.createElement("audio");
+  box.className="mix";audio.controls=true;audio.src=m.url;audio.preload="metadata";
+  box.append(make("strong",fmt(m.gain,2)),make("small",(m.early?"早期反射开":"早期反射关")+" · 尾静音 "+fmt(m.tail,2)+" s"),audio);
+  $("mixes").append(box)
+}
+document.addEventListener("play",e=>{for(const a of document.querySelectorAll("audio"))if(a!==e.target)a.pause()},true);
+list();
+</script>
+</body>
+</html>

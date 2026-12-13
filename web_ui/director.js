@@ -18,7 +18,7 @@ const Director = (() => {
     pending:tr("待复核","Pending"), approved:tr("已通过","Approved"), rework:tr("返工","Rework"),
     splice:tr("原声拼接","Spliced"), takes:tr("有候选","Versions")});
   const why = {late_onset:"起音偏迟",long_tail:"长尾",long_pause:"长停顿",possible_omission:"疑似漏字",
-    possible_insertion:"疑似多字",asr_mismatch:"转写差异",repeated_ending:"疑似重复尾音",
+    asr_loop:"转写疑似循环，需试听",possible_insertion:"疑似多字",asr_mismatch:"转写差异",repeated_ending:"疑似重复尾音",
     missing_lip_sync:"缺少口型",corrupt_fuz_header:"文件头损坏",decode_failed:"解码失败",
     clipped_output:"削波",near_silent_output:"近静音",speaker_drift:"声纹偏移",pitch_drift:"音高偏移"};
   const label = flag => tr(why[flag] || flag.replace("name_check:", "专名 · ").replace("duration_ratio_", "时长比 "), flag);

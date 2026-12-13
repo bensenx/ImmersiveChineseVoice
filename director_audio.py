@@ -164,6 +164,39 @@ def syllables(text):
     return get_skyrim_pinyin(re.sub(r"[^\u4e00-\u9fff]", "", text)).lower().split()
 
 
+def ending_issue(expected, heard):
+    """Require a repeated phrase or a restarted opening. Mid-line insertions are unrelated."""
+    if len(heard) >= 8 and len(set(heard[-8:])) == 1 and heard[-8:] != expected[-8:]:
+        return "asr_loop"
+    if (len(heard) > len(expected) >= 3 and heard[-2:] == expected[:2]
+            and heard[-2:] != expected[-2:] and heard[:2] == expected[:2]):
+        return "repeated_ending"
+    for n in range(2, min(7, len(heard)//2+1)):
+        phrase = heard[-n:]
+        if phrase == heard[-2*n:-n] and expected[-n:] != expected[-2*n:-n]:
+            if set(phrase) <= {"ha", "he", "hei"} and expected and expected[-1] in phrase:
+                continue
+            return "repeated_ending"
+    return None
+
+
+def refresh_ending(row):
+    """Reclassify pre-fix caches without re-running Whisper or changing installed audio."""
+    if "repeated_ending" not in row.get("asr_flags", []):
+        return
+    issue = ending_issue(syllables(row["spoken_text"]), syllables(row["asr_text"]))
+    if issue == "repeated_ending":
+        return
+    row["suspicion_score"] -= 35
+    for field in ("flags", "asr_flags"):
+        row[field] = [f for f in row[field] if f != "repeated_ending"]
+        if issue:
+            row[field].append(issue)
+    if not row["asr_flags"]:
+        row["suspicion_score"] -= 22
+    row["qa_flags"] = row["flags"]
+
+
 def compare_script(text, heard, names=()):
     a, b = syllables(text), syllables(heard)
     flags = []
@@ -182,12 +215,9 @@ def compare_script(text, heard, names=()):
         flags.append("possible_omission")
     if len(b)-len(a) >= 2:
         flags.append("possible_insertion")
-    if len(b) > len(a) and len(a) >= 3 and (b[-2:] == a[:2] or b[-2:] == a[-2:]):
-        flags.append("repeated_ending")
-    if any(b[-n:] == b[-2*n:-n] and a[-n:] != a[-2*n:-n]
-           for n in range(2, min(7, len(b)//2+1))):
-        if "repeated_ending" not in flags:
-            flags.append("repeated_ending")
+    issue = ending_issue(a, b)
+    if issue:
+        flags.append(issue)
     for name in names:
         expected = syllables(name)
         if name in text and expected and not any(b[i:i+len(expected)] == expected for i in range(len(b))):

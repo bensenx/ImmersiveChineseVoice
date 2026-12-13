@@ -16,6 +16,21 @@ def work(sb):
                                 apply_legacy_filter=False)
 
 
+def test_ending_requires_actual_repetition():
+    for source, heard in (("你在这啊，好狗狗", "你在这儿啊好狗狗"),
+                          ("这颗星最后会消失", "这颗心里最后会消失"),
+                          ("你会看到的，呵哈哈", "你会看到的哈哈哈哈")):
+        assert "repeated_ending" not in audio.compare_script(source, heard)["asr_flags"]
+    assert "repeated_ending" in audio.compare_script("他们来了", "他们来了来了")["asr_flags"]
+    assert "asr_loop" in audio.compare_script("凡人，拿着钉锤", "凡人" + "书"*10)["asr_flags"]
+    row = dict(spoken_text="你在这啊好狗狗", asr_text="你在这儿啊好狗狗",
+               flags=["long_tail", "repeated_ending"], asr_flags=["repeated_ending"],
+               suspicion_score=62)
+    audio.refresh_ending(row)
+    audio.refresh_ending(row)
+    assert row["flags"] == ["long_tail"] and row["suspicion_score"] == 5
+
+
 def test_qa_script_and_timing():
     result = audio.compare_script("是时候让我之光彩重现天际了。", "是時候讓我之光才重現天境是時", ["天际"])
     assert {"asr_mismatch", "name_check:天际", "repeated_ending"} <= set(result["asr_flags"])

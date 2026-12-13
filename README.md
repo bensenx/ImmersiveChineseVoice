@@ -15,6 +15,8 @@ uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" -
 uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" --room-key skyrim.esm/maleuniquemolagbal/da10__00022eed_1
 ```
 
+运行 `uv run scripts/benchmark_report.py "<基准目录>" --room "<混响目录>"` 可把基准日志和音频导出为离线交叉试听页。基准需启用 `--asr`，混响目录可省略。双击基准目录下的 `listening/index.html`，选择台词即可切换配置。显存为每两秒抽样的首张 GPU 整卡用量。
+
 基准在 `Temp/director-bench` 下复制语音包并独立生成。第一条基准指令会实际运行九组推理，需预留显存、磁盘空间及时间。第二条会对同一干声渲染三档混响，最后一档关闭早期反射。仅供试听，不修改游戏目录。
 
 

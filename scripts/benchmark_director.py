@@ -5,7 +5,10 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import threading
+import time
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,6 +24,46 @@ def select(rows, count):
     if len(ordered) <= count:
         return ordered
     return [ordered[(2*i+1)*len(ordered)//(2*count)] for i in range(count)]
+
+
+def measure(lines, out, workers):
+    """Record end-to-end first voice latency and optional total device memory."""
+    start = time.monotonic()
+    ticks, samples = [], []
+    stop = threading.Event()
+
+    def sample():
+        exe = shutil.which("nvidia-smi")
+        while exe and not stop.is_set():
+            try:
+                value = subprocess.check_output(
+                    [exe, "--id=0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                    timeout=4, stderr=subprocess.DEVNULL)
+                samples.append(int(value.strip()))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return
+            stop.wait(2)
+
+    def tick(*_):
+        ticks.append(time.monotonic()-start)
+        if len(ticks) == 1 or len(ticks) % 12 == 0:
+            print(out.name, len(ticks), "/", len(lines), flush=True)
+
+    monitor = threading.Thread(target=sample, daemon=True)
+    monitor.start()
+    try:
+        summary = pipe.run_generation(lines, out, engine_name="voxcpm", perf={"gpu_workers": workers},
+                                      on_progress=tick)
+    finally:
+        stop.set()
+        monitor.join(5)
+        pipe.shutdown_cached_engines()
+    summary["performance"].update(
+        first_seconds=round(ticks[0], 2) if ticks else None,
+        peak_total_gpu_mib=max(samples, default=None),
+        steady_lpm=round(60*(len(ticks)-1)/(ticks[-1]-ticks[0]), 2)
+        if len(ticks) > 1 and ticks[-1] > ticks[0] else None)
+    return summary
 
 
 def main():
@@ -81,10 +124,7 @@ def main():
                         profile.early_echo = echo
                         profile.adaptive_room = False
                 store.save()
-                try:
-                    summary = pipe.run_generation(lines, out, engine_name="voxcpm", perf={"gpu_workers": workers})
-                finally:
-                    pipe.shutdown_cached_engines()
+                summary = measure(lines, out, workers)
                 stats = summary["performance"]
                 if summary["generated"] != len(lines) or summary["skipped_error"]:
                     raise RuntimeError(summary)
