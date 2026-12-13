@@ -461,10 +461,12 @@ def cmd_generate(args: argparse.Namespace) -> int:
         user_selections=user_sel,
     )
     engine_name = args.engine or _resolve_engine()
-    todo, skipped = filter_completed(work, out_dir, engine_name=engine_name)
+    perf = dict(gpu_workers=args.gpu_workers, batch_steps=args.batch_steps)
+    todo, skipped = filter_completed(work, out_dir, engine_name=engine_name, perf=perf)
     summary = run_generation(
         work_list=todo,
         output_mod_dir=out_dir,
+        perf=perf,
         engine_name=engine_name,
     )
     summary["skipped_before_run"] = skipped
@@ -768,6 +770,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_gen = sub.add_parser("generate", help="Run full 4-stage batch generation and FUZ deployment")
     _add_mod_filters(s_gen)
     s_gen.add_argument("--engine", default=None)
+    s_gen.add_argument("--gpu-workers", type=int, choices=(0, 1, 2, 3), default=0,
+                       help="0 uses live free VRAM. Manual requests are capped by available memory.")
+    s_gen.add_argument("--batch-steps", type=int, choices=(0, 4, 6, 8, 10, 12, 14, 16), default=0,
+                       help="VoxCPM batch override. 0 keeps each actor's recipe.")
 
     def _add_output_scope_filters(sp):
         sp.add_argument("--plugins", nargs="*", default=None)

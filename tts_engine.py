@@ -510,6 +510,7 @@ class VoxCPMEngine(_SubprocessJSONEngine):
         inference_timesteps: int | None = None,
         denoise: bool = False,
         use_cn_anchor: bool = False,
+        seed: int | None = None,
     ) -> bool:
         if speed != 1.0:
             self._warn_unsupported("explicit speed multiplier", f"(speed={speed:.2f}; use control prompt instead)")
@@ -521,6 +522,8 @@ class VoxCPMEngine(_SubprocessJSONEngine):
             "denoise": bool(denoise),
             "use_cn_anchor": bool(use_cn_anchor),
         }
+        if seed is not None:
+            request["seed"] = int(seed)
         if emotion_audio and ref_text and cloning_mode == "ultimate":
             request["acting_wav"] = os.path.abspath(str(emotion_audio))
         if ref_text:

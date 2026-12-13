@@ -127,6 +127,7 @@ async function setLang(lang) {
   CURRENT_LANG = lang === "en" ? "en" : "zh";
   try { localStorage.setItem("lang", CURRENT_LANG); } catch {}
   applyI18n();
+  refreshBatchPlan();
   rerenderDynamic();
   try {
     const cfg = { ...(state.config || {}), language: CURRENT_LANG };
@@ -379,7 +380,8 @@ async function loadConfig() {
   document.getElementById("csv-path").value = state.config.csv_path || "";
   const eng = state.config.tts_engine || "voxcpm";
   document.getElementById("tts-engine").value = eng;
-  document.getElementById("gpu-workers").value = String(state.config.perf?.gpu_workers || 0);
+  document.getElementById("gpu-workers").value = String(Math.min(3,state.config.perf?.gpu_workers || 0));
+  document.getElementById("batch-steps").value = String(state.config.perf?.batch_steps || 0);
   syncEngineCardsVisual(eng);
   checkResumeOnMo2PathReady();
 }
@@ -389,7 +391,7 @@ async function saveConfig() {
     mo2_path: document.getElementById("mo2-path").value.trim(),
     csv_path: document.getElementById("csv-path").value.trim(),
     tts_engine: document.getElementById("tts-engine").value,
-    perf: {...(state.config.perf || {}),gpu_workers:Number(document.getElementById("gpu-workers").value)},
+    perf: {...(state.config.perf || {}), ...batchOptions()},
     language: CURRENT_LANG,
   };
   state.config = body;
@@ -488,7 +490,63 @@ if (detectMo2Btn) {
   detectMo2Btn.addEventListener("click", () => detectMo2Instances(false));
 }
 
+function batchOptions() {
+  return {
+    gpu_workers: Number(document.getElementById("gpu-workers").value),
+    batch_steps: Number(document.getElementById("batch-steps").value)
+  };
+}
+
+function describeBatch(plan, preview = false) {
+  const zh = CURRENT_LANG === "zh";
+  const info = [zh ? plan.workers+" 进程" : plan.workers+" worker(s)"];
+  if (plan.steps) info.push((plan.step_options?.join("/") || plan.steps)+(zh ? " 步" : " steps"));
+  if (preview && plan.estimated_seconds && plan.reason !== "low") {
+    const mins = (plan.estimated_seconds/60).toFixed(1);
+    info.push(zh ? "约 "+mins+" 分钟" : "~"+mins+" min");
+  }
+  if (plan.free_mib != null) info.push((plan.free_mib/1024).toFixed(1)+(zh ? " GiB 可用" : " GiB free"));
+  const reasons = {
+    unknown: zh ? "无法读取显存" : "VRAM unknown",
+    measured: zh ? "按本机实测选择" : "Based on local benchmarks",
+    low: zh ? "低于单进程建议余量，请先释放显存" : "Below the recommended minimum. Free GPU memory first",
+    limited: zh ? "已按显存或任务数降低并发" : "Limited by free VRAM or queue size",
+    single_engine: zh ? "此组合仅支持单进程" : "Single worker only"
+  };
+  if (reasons[plan.reason]) info.push(reasons[plan.reason]);
+  return info.join(" · ");
+}
+
+let batchRequest = 0;
+let batchTimer;
+function refreshBatchPlan() {
+  const seq = ++batchRequest;
+  clearTimeout(batchTimer);
+  batchTimer = setTimeout(() => fetchBatchPlan(seq), 80);
+}
+async function fetchBatchPlan(seq) {
+  const engine = document.getElementById("tts-engine").value;
+  const box = document.getElementById("batch-plan");
+  document.getElementById("batch-step-field").hidden = engine !== "voxcpm";
+  document.getElementById("gpu-workers").disabled = !["voxcpm","cosyvoice3"].includes(engine);
+  const opts = batchOptions();
+  const query = new URLSearchParams({engine,workers:opts.gpu_workers,steps:opts.batch_steps});
+  const zh = CURRENT_LANG === "zh";
+  try {
+    const res = await fetch("/api/batch-plan?"+query);
+    if (!res.ok) throw new Error();
+    const plan = await res.json();
+    if (seq !== batchRequest) return;
+    box.dataset.warning = String(plan.reason === "low");
+    box.textContent = (zh ? "以 36 句估算 · " : "36-line preview · ") + describeBatch(plan, true)
+      + (zh ? "。开工时按实际队列与可用显存重新计算。" : ". Rechecked at batch start.");
+  } catch {
+    if (seq === batchRequest) box.textContent = zh ? "启动时计算并发数" : "Worker count will be checked at startup";
+  }
+}
+
 function syncEngineCardsVisual(selectedValue) {
+  refreshBatchPlan();
   document.querySelectorAll("#engine-cards .engine-card").forEach(card => {
     const val = card.dataset.engine;
     const isSel = val === selectedValue;
@@ -519,7 +577,12 @@ document.querySelectorAll("#engine-cards .engine-card").forEach(card => {
   });
 });
 
-document.getElementById("gpu-workers").addEventListener("change", saveConfig);
+for (const id of ["gpu-workers", "batch-steps"]) {
+  document.getElementById(id).addEventListener("change", () => {
+    refreshBatchPlan();
+    saveConfig();
+  });
+}
 document.getElementById("tts-engine").addEventListener("change", async (e) => {
   syncEngineCardsVisual(e.target.value);
   await saveConfig();
@@ -2893,6 +2956,7 @@ document.getElementById("btn-studio-run").addEventListener("click", async () => 
     } else {
       const errs = (data.results || []).filter(r => !r.ok).map(r => `${r.file_name}: ${r.error}`);
       outBox.textContent = `✅ 完成：成功生成 ${data.succeeded}/${data.total} 条 .fuz 语音（目录：${data.output_dir}）` +
+        (data.batch_plan ? "\n"+describeBatch(data.batch_plan) : "") +
         (errs.length ? `\n失败项：${errs.join("；")}` : "");
     }
   } catch (err) {
@@ -3032,13 +3096,13 @@ socket.on("verified", ({done,total})=>{
   if(label)label.textContent=(CURRENT_LANG==="zh"?"已封装校验 ":"Verified ")+done+" / "+total;
 });
 
-socket.on("work_planned", ({ total, todo, skipped_existing, engine, gpu_workers, eta_display }) => {
+socket.on("work_planned", ({ total, todo, verified, skipped_existing, engine, batch_plan, eta_display }) => {
   document.getElementById("kpi-proc-eta").textContent=eta_display||"—";
   const log = document.getElementById("process-log");
   const line = document.createElement("div");
-  line.textContent = t("step4.plan_line", { engine, todo, total, skipped: skipped_existing })+" · GPU × "+gpu_workers;
+  line.textContent = t("step4.plan_line", { engine, todo, total, skipped: skipped_existing }) + (batch_plan ? " · "+describeBatch(batch_plan) : "");
   document.getElementById("verified-count").textContent =
-    (CURRENT_LANG==="zh"?"已封装校验 ":"Verified ")+(total-todo)+" / "+total;
+    (CURRENT_LANG==="zh"?"已封装校验 ":"Verified ")+(verified ?? total-todo)+" / "+total;
   log.appendChild(line);
 });
 

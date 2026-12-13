@@ -9,16 +9,35 @@
 5. 批量生成默认按台词缓存干声。仅改后期时，合成输入相同的台词可直接重混。跨台词复用需在角色中开启。单句重制、候选和实验室试听始终重新合成。前台预计时间来自本机完整批次，运行时随最近 12–50 句校准。首次运行暂无估算。多进程会增加显存占用，建议先选自动。
 6. 模型权重、`Temp/director` 的解码和推理缓存、`VoicePackStorage` 的参考音色及历史版本均保留在本机。迁移工作区请备份角色库、复核记录及输出目录元数据。复核记录按输出绝对路径隔离。缓存可在停止任务后清理。旧清单缺少的指纹在下次实际生成时补齐。
 
+### 批量进程和步数
+
+[查看 2026-12-12 的实测数据与样本限制](docs/batch-tuning-2026-12-12.md)
+
+在「环境与引擎」选择自动进程。MO2 和新台词工坊会在启动前重读首个可见 NVIDIA 设备的空闲显存。若有实测数据，调度器按预计完成时间选进程，5% 以内优先少开进程。手动并发也受空闲显存和待办数限制。混合引擎、12 句以内的队列或未能读取显存时，自动模式使用单进程。低于单进程建议值时会提示风险，单进程仍可能耗尽显存。运行过程中不会强制切换已选声线的引擎。
+
+| 引擎 | 单进程建议空闲 | 双进程建议空闲 | 三进程建议空闲 | 36 句建议 |
+|---|---:|---:|---:|---|
+| VoxCPM2 | 9.5 GiB | 18.5 GiB | 26 GiB | 优先双进程，4 步试音，6 步提速，10 步均衡，12 步复核难句 |
+| CosyVoice3 | 4.5 GiB | 8.5 GiB | 12 GiB | 在显存预算内按实测选择，最多三进程 |
+
+表中阈值由 RTX 5090 上 17 种声线、36 句实测峰值推算，含额外余量。CosyVoice3 数据来自 GPU 主模型和 CPU 语音分词器。其他显卡、后台程序、长台词和推理环境都会影响结果。当前设备的额外用量峰值乘 1.10 再加 512 MiB 若更高，会优先采用较高值。没有实测时，自动模式下不足 24 句用一个进程，更大批次最多两个进程。
+
+步数默认沿用角色配方或工坊设置。选择数字后会持续应用到 VoxCPM 批量任务。切回「沿用」即可恢复原来的配方。步数变化会重新判定是否需要生成，只改进程数可继续复用同一成品。命令行在 `icv_ctl.py generate` 的原参数后追加 `--gpu-workers 0 --batch-steps 10`。CosyVoice3 不使用此步数参数。
+
+### 在自己的机器上复测
+
+关闭其他占用显存的任务，按预算删减下方的进程数。基准会复制语音包到 `Temp/director-bench`，从本机可读的英文原声选取长短不同的台词，逐组重新合成、生成口型、封装并校验。计时包含冷启动和封装，离线中文转写另计。重复种子有助于同句对比，仍可能有个别样本差异。
+
 ```powershell
 uv run icv_ctl.py qa --mo2 "<MO2>" --analyse --asr --voiceprint --top 0
-uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" --steps 12 14 16 --workers 1 2 3 --count 36 --asr
-uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" --room-key skyrim.esm/maleuniquemolagbal/da10__00022eed_1
+uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" --steps 8 10 12 --workers 1 2 3 --count 36 --asr --seed 20261212 --calibrate
+uv run scripts/benchmark_director.py --pack "<MO2>/mods/ChineseVoicePack_Auto" --engine cosyvoice3 --workers 1 2 3 --count 36 --asr --calibrate
+uv run scripts/benchmark_report.py "<VoxCPM基准目录>" --compare "<CosyVoice3基准目录>" --timbre
 ```
 
-运行 `uv run scripts/benchmark_report.py "<基准目录>" --room "<混响目录>"` 可把基准日志和音频导出为离线交叉试听页。基准需启用 `--asr`，混响目录可省略。双击基准目录下的 `listening/index.html`，选择台词即可切换配置。显存为每两秒抽样的首张 GPU 整卡用量。
+`--calibrate` 只将完整、未命中干声缓存且每组至少 12 句的计时写入 `Temp/director/batch-calibration.json`。每张显卡、每种配置保留最近五次。只复测某一句可用 `--only-key 插件名/声线/文件主名`。混响对照使用 `--room-key`，共用一次干声，试听页用 `--room` 加入混响目录。
 
-基准在 `Temp/director-bench` 下复制语音包并独立生成。第一条基准指令会实际运行九组推理，需预留显存、磁盘空间及时间。第二条会对同一干声渲染三档混响，最后一档关闭早期反射。仅供试听，不修改游戏目录。
-
+打开第一组基准下的 `listening/index.html` 对照原包与新配音。`--timbre` 额外加入英文原声和本地 CAMPPlus 声纹相似度，需本机 IndexTTS2 环境和权重。显存每约半秒抽样，页面只对有一至三进程完整实测的组合提供显存试算。转写提示和声纹仅供复核。
 
 [![Release](https://img.shields.io/github/v/release/bensenx/ImmersiveChineseVoice?label=release)](https://github.com/bensenx/ImmersiveChineseVoice/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/bensenx/ImmersiveChineseVoice/total)](https://github.com/bensenx/ImmersiveChineseVoice/releases)

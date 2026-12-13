@@ -77,6 +77,23 @@ def dry_root(root):
     return da.CACHE / "dry" / da.digest(str(Path(root).resolve()).casefold())[:24]
 
 
+def generate_audible(engine, **kwargs):
+    """Retry a near-silent dry take once, before normalisation, caching or packing."""
+    output = Path(kwargs["output_path"])
+    for attempt in range(2):
+        if not engine.generate(**kwargs) or not output.is_file():
+            return False
+        try:
+            if da.audible(output):
+                return True
+        except (ValueError, EOFError, OSError, wave.Error):
+            log.warning("Unreadable dry take %s", output.name)
+        log.warning("Silent or invalid dry take %s (attempt %d/2)", output.name, attempt+1)
+        if kwargs.get("seed") is not None:
+            kwargs["seed"] = (kwargs["seed"]+1) % 2**32
+    return False
+
+
 def render(get_engine, root, key, model, perf, shared, *, output_path, fresh=False, **kwargs):
     """Serialize duplicate misses and keep the immutable dry WAV separate from all post-FX."""
     params = dict(kwargs)
@@ -90,7 +107,8 @@ def render(get_engine, root, key, model, perf, shared, *, output_path, fresh=Fal
     with LOCKS[int(signature[:5], 16) % len(LOCKS)]:
         if not fresh and path.is_file():
             try:
-                da.read_wav(path)
+                if not da.audible(path):
+                    raise ValueError("Near-silent cached WAV")
                 data = path.read_bytes()
                 if da.read_json(path.with_suffix(".json")).get("sha") == da.fingerprint(path):
                     da.atomic_write(output, data)
@@ -98,9 +116,8 @@ def render(get_engine, root, key, model, perf, shared, *, output_path, fresh=Fal
             except (ValueError, EOFError, OSError, wave.Error):
                 log.warning("Ignoring invalid dry take %s", signature)
         engine = get_engine()
-        if not engine.generate(output_path=output_path, **kwargs) or not output.is_file():
+        if not generate_audible(engine, output_path=output_path, **kwargs):
             return False, False
-        da.read_wav(output)
         try:
             da.atomic_write(path, output.read_bytes())
             da.save_json(path.with_suffix(".json"), {"sha": da.fingerprint(output)})
@@ -112,7 +129,8 @@ def render(get_engine, root, key, model, perf, shared, *, output_path, fresh=Fal
 def bucket(engine, workers, profile, text):
     length = "short" if len(text) <= 9 else "medium" if len(text) <= 24 else "long"
     fx = int(profile.fx_preset not in ("", "none") or profile.spatial_match)
-    return f"{engine}/{workers}/{profile.inference_timesteps}/{length}/{fx}"
+    steps = profile.inference_timesteps if engine == "voxcpm" else 0
+    return f"{engine}/{workers}/{steps}/{length}/{fx}"
 
 
 def history():

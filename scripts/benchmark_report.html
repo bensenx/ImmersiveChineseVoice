@@ -42,7 +42,9 @@ td.rate{width:27%;font-weight:bold}
 #takes{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px}
 #takes button{padding:7px 0;font-size:13px;white-space:nowrap}
 audio{width:100%;height:42px;margin:8px 0}
-#heard{min-height:64px;font-size:14px}
+#heard{min-height:44px;font-size:14px}
+#note{font-size:14px;background:#fff6e5;color:#7b471a;border-radius:8px;padding:9px;margin-bottom:8px}
+#note:empty{display:none}
 #details{font-size:13px;color:var(--teal);min-height:26px}
 #mix{margin-top:18px}
 #mixes{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
@@ -51,22 +53,40 @@ audio{width:100%;height:42px;margin:8px 0}
 footer{margin-top:16px}
 .scroll{overflow-x:auto}
 #legend{margin-top:15px}
+#planner{margin-bottom:18px}
+#planner .bar{gap:16px}
+#memory{accent-color:var(--teal);width:clamp(124px,18vw,230px);vertical-align:middle}
+#free{font-weight:bold;color:var(--teal);font-variant-numeric:tabular-nums}
+#choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,195px),1fr));gap:10px;margin:12px 0}
+#choices button{text-align:left;background:#f0f6f1}
+#choices button:disabled{opacity:.68;background:#fafaf7;cursor:default}
+#choices strong{display:block;font-size:16px;margin:3px 0}
+#choices button:not(:disabled) strong{color:var(--teal)}
+#takes button{font-variant-numeric:tabular-nums}
+@media(min-width:1031px){#player{position:sticky;top:16px}}
 @media(max-width:1030px){.grid{grid-template-columns:1fr}#player{grid-row:1}#sentence{min-height:0;margin-bottom:15px}}
 @media(max-width:640px){main,header{padding-left:12px;padding-right:12px}header{display:block;padding-top:16px}h1{font-size:25px}section{padding:14px}#mixes{grid-template-columns:1fr}table{min-width:492px}#takes button{font-size:12px}#sentence{font-size:18px}}
 </style>
 </head>
 <body>
-<header><div><b>MANDARIN BORN　/　VOXCPM 2</b><h1>同句配音交叉试听</h1></div><p id="overview"></p></header>
+<header><div><b>MANDARIN BORN　/　批量配音</b><h1>同句配音交叉试听</h1></div><p id="overview"></p></header>
 <main>
+<section id="planner" hidden>
+<div class="bar"><h2>按可用显存选进程</h2>
+<label>空闲显存 <input type="range" id="memory" min="2" max="32" step="0.5" value="28"> <output id="free" for="memory"></output></label>
+<label>待生成 <select id="lines"><option>6</option><option>12</option><option selected>36</option><option>100</option><option>500</option><option>2000</option></select> 句</label></div>
+<div id="choices"></div>
+<small>按本机冷启动、持续吞吐和封装时间估算。显存档位为模拟值，含波动余量。预计耗时相差 5% 以内时优先少开进程。点选配置可切换试听。</small>
+</section>
 <div class="grid">
 <section>
 <h2>本机批次表现</h2>
 <p>按生成与封装速度排序。点击配置名，在右侧试听同一句。</p>
 <div class="scroll"><table>
-<thead><tr><th>进程 × 步数</th><th>句 / 分</th><th>首句 s</th><th>P95 s</th><th>显存 GiB</th><th>转写提示</th></tr></thead>
+<thead><tr><th>配置</th><th>句 / 分</th><th>首句 s</th><th>P95 s</th><th>新增 GiB</th><th>转写提示</th><th>声纹</th></tr></thead>
 <tbody id="results"></tbody>
 </table></div>
-<p id="legend">首句含模型加载。P95 统计逐句推理耗时，不计模型启动。显存为整卡采样峰值。转写提示按句计数，包含专名与音节差异，需听原句确认。</p>
+<p id="legend">首句含模型加载。P95 统计逐句推理耗时，不计模型启动。V 和 C 分别为 VoxCPM 和 CosyVoice3，数字表示进程数，× 后为步数。显存按合成前后的整卡用量差值计算，* 表示旧记录仅有整卡峰值，未配对随机种子。转写提示包含专名和音节差异，需听原句确认。声纹为与对应英文原声的 CAMPPlus 余弦相似度中位数，跳过近静音样本，受混响、语种和句长影响。</p>
 </section>
 <section id="player">
 <div class="bar between"><h2>逐句复核</h2><label><input id="flagged" type="checkbox"> 仅看有提示的句子</label>
@@ -76,7 +96,7 @@ footer{margin-top:16px}
 <div id="speaker"></div><div id="sentence"></div>
 <div id="takes"></div>
 <audio id="audio" controls preload="metadata"></audio>
-<div id="details"></div><p id="heard"></p>
+<div id="details"></div><p id="heard"></p><p id="note"></p>
 <small>空格播放或暂停，A 听原包，B 听所选配置。标点、同音字和繁简差异请结合音频判断。</small>
 </section>
 </div>
@@ -84,7 +104,7 @@ footer{margin-top:16px}
 <p>三版共用一次合成。前两版改变混响强度，第三版还关闭了早期反射。尾静音以 20 毫秒窗口测量。</p>
 <div id="mixes"></div>
 </section>
-<footer>离线试听 · 模型每组各生成一次。随机表演会影响音色和发音，复听结果只代表本次样本。音频文件保存在同级 audio 文件夹中。</footer>
+<footer>离线试听 · 每组各生成一次。随机表演会影响音色和发音，结果仅代表本次样本。音频文件保存在同级 audio 文件夹中。</footer>
 </main>
 <script type="application/json" id="payload">__BENCHMARK__</script>
 <script>
@@ -92,21 +112,29 @@ const data=JSON.parse(document.getElementById("payload").textContent);
 const $=id=>document.getElementById(id);
 const make=(tag,t)=>{const el=document.createElement(tag);el.textContent=t;return el};
 const fmt=(n,d=1)=>n==null?"—":n.toFixed(d);
-const name=g=>g.workers+" × "+g.steps;
+const name=g=>(g.engine==="cosyvoice3"?"C":"V")+g.workers+(g.steps?" × "+g.steps:"");
 const groups=data.groups.sort((a,b)=>b.lines_per_minute-a.lines_per_minute);
-const label={late_onset:"起音晚",long_pause:"停顿长",long_tail:"长尾",possible_omission:"疑似漏字",possible_insertion:"疑似多字",asr_mismatch:"转写差异",repeated_ending:"疑似尾音重复",asr_loop:"转写循环"};
+const label={near_silent_output:"近乎静音",late_onset:"起音晚",long_pause:"停顿长",long_tail:"长尾",possible_omission:"疑似漏字",possible_insertion:"疑似多字",asr_mismatch:"转写差异",repeated_ending:"疑似尾音重复",asr_loop:"转写循环"};
 const show=f=>label[f]||f.replace("name_check:","专名 · ");
-const count=v=>v.slice(1).filter(t=>t.flags.length).length;
+const count=v=>v.slice(1).filter(t=>t.flags.length||t.note).length;
 let view=[],index=0,option=groups[0].name,last=option;
-$("overview").textContent=data.voices.length+" 句  /  "+groups.length+" 组  /  "+groups.reduce((n,g)=>n+g.count,0)+" 条新配音";
+$("overview").textContent=data.voices.length+" 句  /  "+groups.length+" 组  /  "+groups.reduce((n,g)=>n+g.count,0)+" 条配音";
 for(const g of groups){
   const tr=document.createElement("tr"),key=make("button",name(g)),td=make("td","");
   tr.dataset.name=g.name;key.onclick=()=>choose(g.name,true);td.append(key);
   const rate=make("td",""),bar=make("div",fmt(g.lines_per_minute,2)),fill=make("i","");
   fill.style.width=g.lines_per_minute/groups[0].lines_per_minute*100+"%";bar.append(fill);rate.className="rate";rate.append(bar);
   tr.append(td,rate,make("td",fmt(g.first_seconds)),make("td",fmt(g.tts_p95)),
-    make("td",g.peak_total_gpu_mib?fmt(g.peak_total_gpu_mib/1024):"—"),make("td",g.flagged+" / "+g.count));
+    make("td",g.peak_extra_mib?fmt(g.peak_extra_mib/1024):g.peak_total_gpu_mib?fmt(g.peak_total_gpu_mib/1024)+"*":"—"),
+    make("td",g.flagged+" / "+g.count),make("td",fmt(g.similarity,3)));
+  if (g.historical) key.title="先前批次，随机种子未配对";
+  if (g.silent) {const warn=make("small"," 静音 "+g.silent);warn.className="score";td.append(warn)}
+  tr.title="整卡峰值 "+fmt(g.peak_total_gpu_mib==null?null:g.peak_total_gpu_mib/1024)+" GiB · 音节差异均值 "+fmt(g.mean_error,3);
   $("results").append(tr)
+}
+if(data.voices[0][0].english){
+  const button=make("button","英文");button.dataset.name="english";
+  button.onclick=()=>choose("english",true);$("takes").append(button);
 }
 for(const g of [{name:"original"},...groups]){
   const button=make("button",g.name==="original"?"原包":name(g));
@@ -114,14 +142,17 @@ for(const g of [{name:"original"},...groups]){
 }
 function choose(id,play=false){
   const v=view[index];if(!v)return;
-  const clip=v.find(t=>t.name===id);
-  option=id;if(id!=="original")last=id;
+  const clip=id==="english"?{url:v[0].english}:v.find(t=>t.name===id);
+  option=id;if(clip.flags)last=id;
   for(const tr of $("results").children)tr.classList.toggle("active",tr.dataset.name===id);
   for(const btn of $("takes").children)btn.classList.toggle("on",btn.dataset.name===id);
   $("audio").src=clip.url;
-  $("details").textContent=clip.flags?(fmt(clip.secs,2)+" 秒　"+(clip.flags.map(show).join(" / ")||"未触发检查提示")):"原包中配";
+  $("details").textContent=clip.flags?(fmt(clip.secs,2)+" 秒　"+(clip.flags.map(show).join(" / ")||"未触发检查提示")):(id==="english"?"英文原声":"原包中配");
+  if(clip.similarity!=null)$("details").textContent+=" · 声纹 "+fmt(clip.similarity,3);
   $("details").classList.toggle("score",!!clip.flags?.length);
   $("heard").textContent=clip.heard?"转写　"+clip.heard:"";
+  $("note").textContent=clip.note?"试听记录　"+clip.note:"";
+  if(groups.find(g=>g.name===id)?.historical)$("details").textContent+=" · 历史样本";
   if(play)$("audio").play().catch(()=>{});
 }
 function go(n){
@@ -136,7 +167,7 @@ function list(){
   const keep=view[index];
   view=data.voices.filter(v=>!$("flagged").checked||count(v)).sort((a,b)=>count(b)-count(a));
   $("pick").replaceChildren(...view.map((v,i)=>new Option(v[0].actor+" · "+($("blind").checked?v[0].stem:v[0].text.slice(0,20)),i)));
-  for(const k of ["sentence","details","heard"])$(k).hidden=$("blind").checked;
+  for(const k of ["sentence","details","heard","note"])$(k).hidden=$("blind").checked;
   go(Math.max(0,view.indexOf(keep)))
 }
 $("flagged").disabled=!data.voices.some(count);
@@ -149,6 +180,32 @@ document.onkeydown=e=>{
    " ":()=>$("audio").paused?$("audio").play():$("audio").pause()}[e.key.toLowerCase()];
  if(f){e.preventDefault();f()}
 };
+function renderPlan(){
+  const free=Number($("memory").value),lines=Number($("lines").value);
+  $("free").textContent=free.toFixed(1)+" GiB";
+  $("choices").replaceChildren();
+  for(const p of data.plans){
+    const capacity=p.floors.filter(m=>free*1024>=m).length;
+    const r=p.rows[lines][capacity-1],title=p.steps?"VoxCPM · "+p.steps+" 步":"CosyVoice3";
+    const card=make("button",""),minimum=p.floors[r?r.workers-1:0];
+    card.append(make("small",title));
+    if(r){
+      const g=groups.find(g=>g.engine===p.engine&&(g.steps||0)===p.steps&&g.workers===r.workers);
+      card.append(make("strong",r.workers+" 进程 · 约 "+(r.seconds/60).toFixed(1)+" 分"));
+      card.onclick=()=>{choose(g.name);$("player").scrollIntoView({block:"nearest"})};
+      card.dataset.name=g.name;
+    }else{
+      card.disabled=true;card.append(make("strong","可用显存不足"));
+    }
+    card.append(make("small","建议预留 ≥ "+(Math.ceil(minimum/102.4)/10).toFixed(1)+" GiB"));
+    $("choices").append(card);
+  }
+}
+if(data.plans.length){
+  $("planner").hidden=false;
+  $("memory").oninput=renderPlan;$("lines").onchange=renderPlan;
+  renderPlan();
+}
 for(const m of data.mixes){
   $("mix").hidden=false;const box=make("div",""),audio=document.createElement("audio");
   box.className="mix";audio.controls=true;audio.src=m.url;audio.preload="metadata";

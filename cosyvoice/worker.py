@@ -133,6 +133,24 @@ def _install_soundfile_load_wav() -> None:
         pass
 
 
+def _configure_frontend_sessions(frontend):
+    """Keep speech tokenization on CPU on Windows. PyTorch synthesis stays on CUDA.
+
+    An ORT GPU build can target a different CUDA major than PyTorch. Even with a
+    compatible build we measured ~43 s extra first-use latency and ~1 GiB extra
+    per worker. Scope this policy to the CosyVoice frontend, not global ORT.
+    """
+    runtime = frontend.onnxruntime
+
+    def session(*args, **kwargs):
+        if kwargs.get("providers") == ["CUDAExecutionProvider"]:
+            kwargs["providers"] = ["CPUExecutionProvider"]
+        return runtime.InferenceSession(*args, **kwargs)
+
+    frontend.onnxruntime = types.SimpleNamespace(**dict(vars(runtime), InferenceSession=session))
+    logger.info("CosyVoice speech tokenizer uses CPU. Synthesis device is selected by PyTorch.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="CosyVoice3 JSON worker")
     parser.add_argument("--model", default=DEFAULT_MODEL_ID)
@@ -227,6 +245,9 @@ def main() -> None:
             "Loading CosyVoice3 from %s (cuda=%s, fp16=%s)...",
             model_target, torch.cuda.is_available(), use_fp16,
         )
+        if sys.platform == "win32":
+            import cosyvoice.cli.frontend as frontend
+            _configure_frontend_sessions(frontend)
         cosyvoice = AutoModel(model_dir=model_target, fp16=use_fp16)
         _install_soundfile_load_wav()
         sample_rate = getattr(cosyvoice, "sample_rate", 24000)

@@ -1,3 +1,8 @@
+.batch-controls {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr));gap:12px;margin-top:12px}
+.batch-controls .field-label {display:block;margin-bottom:6px}
+.batch-controls select {width:100%}
+#batch-plan {margin:8px 0 2px;color:var(--text-2);font-size:13px;line-height:1.6;font-variant-numeric:tabular-nums}
+#batch-plan[data-warning="true"] {color:var(--danger,#db553a);font-weight:600}
 #step-preview .kpi-grid {margin:8px 0;gap:10px}
 #step-preview .kpi-card {padding:10px 16px;display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px}
 #step-preview .kpi-value {font-size:20px}

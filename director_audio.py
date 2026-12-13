@@ -321,6 +321,12 @@ class LocalASR:
 
 
 
+def audible(wav):
+    """Reject digital silence and quantization noise, including long empty generations."""
+    samples, _ = read_wav(wav)
+    return bool(samples.size and (samples.max() > 16 or samples.min() < -16))
+
+
 def publish_checked(wav, target, lip, encode):
     """Never replace an installed voice until its new container is complete and decodable."""
     from audio_fx import inspect_fuz_header
@@ -333,7 +339,8 @@ def publish_checked(wav, target, lip, encode):
         if kind == ".fuz" and (not lip or not Path(lip).is_file() or not Path(lip).stat().st_size):
             raise ValueError("Runalip 未产生非空口型")
         if kind == ".wav":
-            read_wav(wav)
+            if not audible(wav):
+                raise ValueError("合成结果接近静音")
             shutil.copyfile(wav, staged)
             if lip and Path(lip).is_file():
                 shutil.copyfile(lip, staged.with_suffix(".lip"))
@@ -348,7 +355,8 @@ def publish_checked(wav, target, lip, encode):
             check = tmp / "check.wav"
             if not convert_audio_to_wav(staged, check, temp_dir=tmp):
                 raise ValueError("封装后音频无法解码")
-            read_wav(check)
+            if not audible(check):
+                raise ValueError("封装后音频接近静音")
         staged.replace(target)
         if staged.with_suffix(".lip").exists():
             staged.with_suffix(".lip").replace(target.with_suffix(".lip"))

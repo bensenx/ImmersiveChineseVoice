@@ -214,7 +214,7 @@
                   </div>
                   <p class="engine-desc" data-i18n="engine.voxcpm.desc">48kHz 原生超清采样，跨语种音色还原极稳，支持自然语言风格指令与普通话锚点。</p>
                   <div class="engine-meta">
-                    <span class="meta-chip">~8 GB VRAM</span>
+                    <span class="meta-chip">9.5 GiB free</span>
                     <span class="meta-chip">48 kHz</span>
                     <span class="engine-status" data-engine-status="voxcpm"></span>
                   </div>
@@ -238,9 +238,9 @@
                     <span class="engine-title">Fun-CosyVoice3</span>
                     <span class="pill pill-emerald" data-i18n="engine.badge.lightweight">轻量极速</span>
                   </div>
-                  <p class="engine-desc" data-i18n="engine.cosyvoice3.desc">仅需约 3.5 GB 显存即可高速推理，强抗环境底噪，适合轻薄本与入门显卡。</p>
+                  <p class="engine-desc" data-i18n="engine.cosyvoice3.desc">显存占用较低，适合批量克隆。人名、地名和较短的台词建议复听。</p>
                   <div class="engine-meta">
-                    <span class="meta-chip">~3.5 GB VRAM</span>
+                    <span class="meta-chip">4.5 GiB free</span>
                     <span class="meta-chip">0.5B</span>
                     <span class="engine-status" data-engine-status="cosyvoice3"></span>
                   </div>
@@ -267,11 +267,27 @@
                 <option value="cosyvoice3">Fun-CosyVoice3-0.5B</option>
                 <option value="qwen">Qwen3-TTS</option>
               </select>
-              <label class="field-label" for="gpu-workers" data-i18n="step1.workers">并行推理进程</label>
-              <select id="gpu-workers" class="text-input">
-                <option value="0" data-i18n="step1.workers_auto">根据显存和任务量自动选择</option>
-                <option>1</option><option>2</option><option>3</option>
-              </select>
+              <div class="batch-controls">
+                <div>
+                  <label class="field-label" for="gpu-workers" data-i18n="step1.workers">并行推理进程</label>
+                  <select id="gpu-workers" class="text-input" aria-describedby="batch-plan">
+                    <option value="0" data-i18n="step1.workers_auto">自动匹配显存与任务量</option>
+                    <option>1</option><option>2</option><option>3</option>
+                  </select>
+                </div>
+                <div id="batch-step-field">
+                  <label class="field-label" for="batch-steps" data-i18n="step1.batch_steps">VoxCPM 批量步数</label>
+                  <select id="batch-steps" class="text-input" aria-describedby="batch-plan">
+                    <option value="0" data-i18n="step1.batch_inherit">沿用角色或工作室设置</option>
+                    <option value="4" data-i18n="step1.batch_draft">4 · 快速试音</option>
+                    <option value="6" data-i18n="step1.batch_fast">6 · 快速批量</option>
+                    <option>8</option>
+                    <option value="10" data-i18n="step1.batch_balanced">10 · 均衡推荐</option>
+                    <option>12</option><option>14</option><option>16</option>
+                  </select>
+                </div>
+              </div>
+              <div id="batch-plan" role="status" aria-live="polite"></div>
               <span class="field-hint" data-i18n="step1.engine_hint">灰色卡片代表尚未下载模型权重，双击运行根目录 install_dependencies.bat 即可随时增装。</span>
             </div>
           </div>

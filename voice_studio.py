@@ -25,17 +25,21 @@ English line gets correct lip-sync from the same code path a Chinese one does.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import io
 import logging
 import re
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import batch_tuning as tuning
 from director_audio import publish_checked
+from director_perf import generate_audible
 from audio_fx import apply_vocal_fx_preset, normalize_to_target_dbfs
-from tts_engine import DEFAULT_ENGINE
+from tts_engine import DEFAULT_ENGINE, create_engine
 from utils import (
     GenerationManifest, convert_audio_to_wav, get_pinyin_text, run_runalip,
 )
@@ -199,7 +203,7 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
     should get the thirty-nine that worked plus a list of what to fix, not
     nothing.
     """
-    from mo2_pipeline import _get_engine
+    from mo2_pipeline import _get_engine, shutdown_cached_engines
 
     results: list[StudioResult] = []
     todo: list[StudioLine] = []
@@ -230,7 +234,18 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
     if resolved_ref is None or not resolved_ref.exists():
         raise FileNotFoundError(f"Reference audio missing: {resolved_ref}")
 
-    engine = _get_engine(job.engine_name)
+    if len({line.stem.casefold() for line in todo}) != len(todo):
+        raise ValueError("同一批次内不能有重复文件名")
+    perf = job.extras.get("perf") or {}
+    steps = job.inference_timesteps
+    if job.engine_name == "voxcpm" and perf.get("batch_steps") in tuning.STEP_OPTIONS:
+        steps = perf["batch_steps"]
+    if tuning.may_parallelize(len(todo), perf):
+        shutdown_cached_engines()
+    plan = tuning.live_plan(job.engine_name, len(todo), perf, steps=steps)
+    job.extras["batch_plan"] = plan
+    workers = plan["workers"]
+    logger.info("Studio batch plan: %s", plan)
     output_dir = Path(job.output_dir)
     final_dir = output_dir / "sound" / "voice" / job.plugin / job.voice_type
     final_dir.mkdir(parents=True, exist_ok=True)
@@ -251,42 +266,60 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
         wav_dir.mkdir(parents=True, exist_ok=True)
 
         generated: list[tuple[StudioLine, Path]] = []
-        for n, line in enumerate(todo, 1):
-            if progress:
-                progress("tts", n, len(todo), line.file_name)
+        # Each parallel thread owns one independent subprocess and its reference cache.
+        local = threading.local()
+        engines = []
+        single = _get_engine(job.engine_name) if workers == 1 else None
+
+        def render_line(line):
+            if single is None and not hasattr(local, "engine"):
+                local.engine = create_engine(job.engine_name, perf=perf)
+                engines.append(local.engine)
+                local.engine.initialize()
+            engine = single if single is not None else local.engine
             out_wav = wav_dir / f"{line.stem}.wav"
+            base = dict(reference_audio=str(ref_for_tts), text=line.text,
+                        output_path=str(out_wav), speed=job.speed)
+            settings = {}
+            if effective_control:
+                settings["control"] = effective_control
+            if job.cfg_value is not None:
+                settings["cfg_value"] = job.cfg_value
+            if steps is not None:
+                settings["inference_timesteps"] = steps
             try:
-                gen_kwargs: dict = {
-                    "reference_audio": str(ref_for_tts),
-                    "text": line.text,
-                    "output_path": str(out_wav),
-                    "speed": job.speed,
-                }
-                if effective_control:
-                    gen_kwargs["control"] = effective_control
-                if job.cfg_value is not None:
-                    gen_kwargs["cfg_value"] = job.cfg_value
-                if job.inference_timesteps is not None:
-                    gen_kwargs["inference_timesteps"] = job.inference_timesteps
-                ok = engine.generate(**gen_kwargs)
-            except TypeError:
-                ok = engine.generate(
-                    reference_audio=str(ref_for_tts),
-                    text=line.text,
-                    output_path=str(out_wav),
-                    speed=job.speed,
-                )
-            except Exception as e:                       # noqa: BLE001 - reported per line
-                logger.warning("TTS raised for %s: %s", line.file_name, e)
-                results.append(StudioResult(line.file_name, line.text, error=f"TTS 异常：{e}"))
-                continue
-            if not ok or not out_wav.exists():
-                results.append(StudioResult(line.file_name, line.text, error="TTS 生成失败"))
-                continue
-            if effective_fx and effective_fx != "none":
-                apply_vocal_fx_preset(out_wav, effective_fx)
-            normalize_to_target_dbfs(out_wav, target_dbfs=-17.5)
-            generated.append((line, out_wav))
+                try:
+                    ok = generate_audible(engine, **base, **settings)
+                except TypeError:
+                    ok = generate_audible(engine, **base)
+                if not ok:
+                    return StudioResult(line.file_name, line.text, error="TTS 生成失败或近乎静音")
+                if effective_fx and effective_fx != "none":
+                    apply_vocal_fx_preset(out_wav, effective_fx)
+                normalize_to_target_dbfs(out_wav, target_dbfs=-17.5)
+                return out_wav
+            except Exception as exc:
+                logger.warning("TTS raised for %s: %s", line.file_name, exc)
+                return StudioResult(line.file_name, line.text, error=f"TTS 异常：{exc}")
+
+        def collect(outputs):
+            for n, (line, result) in enumerate(zip(todo, outputs), 1):
+                if progress:
+                    progress("tts", n, len(todo), line.file_name)
+                if isinstance(result, StudioResult):
+                    results.append(result)
+                else:
+                    generated.append((line, result))
+
+        if workers == 1:
+            collect(map(render_line, todo))
+        else:
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    collect(pool.map(render_line, todo))
+            finally:
+                for engine in engines:
+                    engine.shutdown()
 
         if generated:
             if progress:
@@ -345,6 +378,8 @@ def _record(job: StudioJob, done: list[StudioResult]) -> None:
               "reference": ref_label}
     if job.control:
         params["control"] = job.control
+    if job.engine_name == "voxcpm":
+        params["steps"] = job.extras["batch_plan"]["steps"]
     for result in done:
         manifest.record(
             GenerationManifest.make_key(job.plugin, job.voice_type,

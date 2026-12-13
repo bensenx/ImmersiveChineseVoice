@@ -28,6 +28,7 @@ from mo2_integration.csv_sync import sync_selections_to_csv
 from mo2_integration.mo2_config import MO2Config, MO2ConfigError
 from mo2_integration.progress_tracker import ProgressTracker, format_seconds
 import director_perf as speedlog
+import batch_tuning as tuning
 from mo2_integration.session_state import SessionState, SessionStatus
 from mo2_integration.user_selections import SelectionReason, UserSelections
 from mo2_pipeline import (
@@ -307,12 +308,26 @@ def api_save_config():
     return jsonify({"ok": True})
 
 
+@app.route("/api/batch-plan")
+def api_batch_plan():
+    engine = request.args.get("engine", DEFAULT_ENGINE)
+    perf = dict(gpu_workers=request.args.get("workers", 0, type=int),
+                batch_steps=request.args.get("steps", 0, type=int))
+    n = max(1, request.args.get("count", 36, type=int))
+    if (engine not in ("voxcpm", "cosyvoice3", "qwen", "indextts2")
+            or perf["gpu_workers"] not in range(4) or perf["batch_steps"] not in (0, *tuning.STEP_OPTIONS)):
+        return jsonify(error="Invalid batch options"), 400
+    return jsonify(_run_in_native_thread(tuning.live_plan, engine, n, perf))
+
+
 @app.route("/api/estimate")
 def estimate_time():
     cfg = _load_config()
     n = max(0, request.args.get("count", 0, type=int))
-    workers = (cfg.get("perf") or {}).get("gpu_workers", 0)
-    return jsonify(seconds=speedlog.estimate(cfg.get("tts_engine") or DEFAULT_ENGINE, workers, count=n))
+    engine = cfg.get("tts_engine") or DEFAULT_ENGINE
+    plan = _run_in_native_thread(tuning.live_plan, engine, n, cfg.get("perf"))
+    seconds = (plan["estimated_seconds"] or speedlog.estimate(engine, plan["workers"], count=n)) if n else None
+    return jsonify(seconds=seconds, batch_plan=plan)
 
 
 @app.route("/api/health")
@@ -706,8 +721,11 @@ def api_studio_synthesize():
             ref_p = cand_p
 
     out_dir = Path(output_dir_raw)
+    if (_active_session.get("thread") and _active_session["thread"].is_alive()) or not review.LOCK.acquire(False):
+        return jsonify(ok=False, message="已有批量配音或复核任务正在运行"), 409
     try:
         job = StudioJob(
+            extras={"perf": _load_config().get("perf") or {}},
             lines=lines,
             plugin=plugin,
             voice_type=voice_type,
@@ -724,6 +742,7 @@ def api_studio_synthesize():
         return jsonify({
             "ok": True,
             "succeeded": sum(1 for r in results if r.ok),
+            "batch_plan": job.extras.get("batch_plan"),
             "total": len(results),
             "output_dir": str(out_dir),
             "results": [
@@ -734,6 +753,8 @@ def api_studio_synthesize():
     except Exception as exc:
         logger.exception("Voice Studio synthesis failed")
         return jsonify({"ok": False, "message": str(exc)}), 500
+    finally:
+        review.LOCK.release()
 
 
 @app.route("/api/voice_design/presets", methods=["GET"])
@@ -1165,7 +1186,7 @@ def on_build_voice_list(data):
 @socketio.on("start_process")
 def on_start_process(data):
     if review.LOCK.locked():
-        socketio.emit("error", {"message": "正在复核，请稍后重试", "recoverable": True})
+        socketio.emit("error", {"message": "已有批量配音或复核任务正在运行，请稍后重试", "recoverable": True})
         return
     """Kick off generation in a background thread."""
     if _active_session.get("thread") and _active_session["thread"].is_alive():
@@ -1258,25 +1279,23 @@ def on_start_process(data):
     _active_session["state"] = session
     _active_session["pause_requested"] = False
 
-    from mo2_pipeline import _resolve_gpu_worker_count
-    profiles = VoiceProfileStore.load(output_dir)
-    jobs = []
-    for item in todo:
-        profile = profiles.resolve(item.plugin, item.voice_type)
-        jobs.append((profile.engine or engine_name, profile, item.spoken_text or item.chinese_text))
-    engines = {job[0] for job in jobs}
-    workers = _resolve_gpu_worker_count(jobs[0][0], len(jobs), perf) if len(engines) == 1 else 1
-    prediction = speedlog.estimate(engine_name, workers, jobs)
-    socketio.emit("work_planned", {
-        "eta_display": format_seconds(prediction) if prediction else None,
-        "gpu_workers": workers,
-        "total": len(all_keys),
-        "todo": len(todo),
-        "skipped_existing": skipped_existing,
-        "engine": engine_name,
-    })
+    tracker = ProgressTracker(total=len(todo))
 
-    tracker = ProgressTracker(total=len(todo), prior_seconds=prediction)
+    def plan_cb(plan, jobs):
+        nonlocal tracker
+        workers = plan["workers"]
+        prediction = speedlog.estimate(engine_name, workers, jobs) if jobs else None
+        tracker = ProgressTracker(total=len(jobs), prior_seconds=prediction)
+        socketio.emit("work_planned", {
+            "eta_display": format_seconds(prediction) if prediction else None,
+            "gpu_workers": workers,
+            "batch_plan": plan,
+            "total": len(all_keys),
+            "todo": len(jobs),
+            "verified": len(session.completed_files),
+            "skipped_existing": skipped_existing,
+            "engine": plan["engine"] if jobs else engine_name,
+        })
 
     def progress_cb(file_name: str, voice_type: str, plugin: str):
         tracker.advance(file_name, voice_type, plugin)
@@ -1310,6 +1329,7 @@ def on_start_process(data):
                 output_mod_dir=output_dir,
                 on_progress=progress_cb,
                 on_verified=verified_cb,
+                on_plan=plan_cb,
                 on_phase_change=phase_cb,
                 should_pause=should_pause,
                 engine_name=engine_name,

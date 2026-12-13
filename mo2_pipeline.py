@@ -21,6 +21,7 @@ import logging
 import os
 import time
 import director_perf as speedlog
+import batch_tuning as tuning
 import queue
 import re
 import shutil
@@ -1262,7 +1263,7 @@ def filter_completed(
 
     todo: list[WorkItem] = []
     for item in work_list:
-        profile = profile_store.resolve(item.plugin, item.voice_type)
+        profile = tuning.batch_profile(profile_store.resolve(item.plugin, item.voice_type), engine_name, perf)
         params = _work_params(item, profile, profile_store, engine_name, perf)
         key = GenerationManifest.make_key(item.plugin, item.voice_type, item.stem)
         if manifest.should_generate(
@@ -1395,8 +1396,7 @@ def _can_recover(item, params, wav):
     if not wav.is_file():
         return False
     try:
-        da.read_wav(wav)
-        return da.read_json(wav.with_suffix(".stage.json")) == _stage_key(item, params, wav)
+        return da.audible(wav) and da.read_json(wav.with_suffix(".stage.json")) == _stage_key(item, params, wav)
     except Exception:
         return False
 
@@ -1500,58 +1500,21 @@ def build_or_get_mo2_voice_bank(
     return None
 
 
-_cached_gpu_vram_mb: int | None = None
+def _resolve_gpu_worker_count(engine_name: str, pending_count: int, perf: dict | None = None) -> int:
+    return tuning.live_plan(engine_name, pending_count, perf)["workers"]
 
 
-def _detect_gpu_vram_mb() -> int:
-    """Detect total NVIDIA GPU VRAM in MB once (cached). Returns 0 if unavailable."""
-    global _cached_gpu_vram_mb
-    if _cached_gpu_vram_mb is not None:
-        return _cached_gpu_vram_mb
-    try:
-        import subprocess
-        res = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=4,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            _cached_gpu_vram_mb = int(float(res.stdout.strip().splitlines()[0]))
-            return _cached_gpu_vram_mb
-    except Exception:
-        pass
-    _cached_gpu_vram_mb = 0
-    return 0
-
-
-def _resolve_gpu_worker_count(
-    engine_name: str,
-    pending_count: int,
-    perf: dict | None = None,
-) -> int:
-    """Choose safe concurrent GPU TTS worker count based on VRAM and batch size.
-
-    VoxCPM2 and CosyVoice3 are heavily Python kernel-launch bound on high-VRAM GPUs
-    (RTX 4080/4090/5080/5090), so sharding batches across 2-3 independent worker
-    subprocesses delivers near-linear 2x-2.6x throughput with bit-exact audio!
-    """
-    if perf and isinstance(perf.get("gpu_workers"), int) and perf["gpu_workers"] >= 1:
-        return max(1, min(4, int(perf["gpu_workers"])))
-    if engine_name not in ("voxcpm", "cosyvoice3") or pending_count < 30:
-        return 1
-    vram = _detect_gpu_vram_mb()
-    if engine_name == "voxcpm":
-        # ~5.5 GB VRAM per worker; amortize parallel load only on real mod-scale batches
-        if vram >= 26000 and pending_count >= 60:
-            return 3
-        if vram >= 15000:
-            return 2
-        return 1
-    if engine_name == "cosyvoice3":
-        if vram >= 15000 and pending_count >= 60:
-            return 3
-        if vram >= 9500:
-            return 2
-    return 1
+def plan_jobs(jobs, perf=None):
+    """Use the actual actor engines and most frequent step count after resume filtering."""
+    from collections import Counter
+    engines = {name for name, _, _ in jobs}
+    if len(engines) != 1:
+        return tuning.plan("mixed" if engines else "idle", len(jobs), perf)
+    steps = Counter(profile.inference_timesteps for _, profile, _ in jobs)
+    result = tuning.live_plan(next(iter(engines)), len(jobs), perf, steps=steps.most_common(1)[0][0])
+    if result["engine"] == "voxcpm" and len(steps) > 1:
+        result.update(step_options=sorted(steps), estimated_seconds=None)
+    return result
 
 
 def _shard_pending_by_speaker(
@@ -1600,6 +1563,8 @@ def run_generation(
     perf: dict | None = None,
     lip_pack_batch_size: int = DEFAULT_LIP_PACK_BATCH_SIZE,
     on_verified: Callable[[str], None] | None = None,
+    benchmark_seed: int | None = None,
+    on_plan: Callable[[dict, list], None] | None = None,
 ) -> dict:
     """4-Stage pipelined synthesis + incremental async LIP/FUZ packing."""
     output_mod_dir = Path(output_mod_dir)
@@ -1663,7 +1628,7 @@ def run_generation(
         on_phase_change("recover")
     stranded = []
     for item in work_list:
-        prof = profile_store.resolve(item.plugin, item.voice_type)
+        prof = tuning.batch_profile(profile_store.resolve(item.plugin, item.voice_type), engine_name, perf)
         params = _work_params(item, prof, profile_store, engine_name, perf)
         if _can_recover(item, params, working_wav_path(output_mod_dir, item)):
             ready[item.key] = params
@@ -1678,7 +1643,7 @@ def run_generation(
 
     for item in work_list:
         speaker_sources.setdefault((item.plugin.lower(), item.voice_type.lower()), []).append(item.source_path)
-        prof = profile_store.resolve(item.plugin, item.voice_type)
+        prof = tuning.batch_profile(profile_store.resolve(item.plugin, item.voice_type), engine_name, perf)
         if item.key in ready:
             continue
         params = _work_params(item, prof, profile_store, engine_name, perf)
@@ -1721,11 +1686,17 @@ def run_generation(
     single_engine_homogenous = len(all_engines_used) == 1
     if single_engine_homogenous:
         engine_name = next(iter(all_engines_used))
-    num_gpu_workers = (
-        _resolve_gpu_worker_count(engine_name, len(pending_items), perf)
-        if single_engine_homogenous
-        else 1
-    )
+    if pending_items and (not single_engine_homogenous or tuning.may_parallelize(len(pending_items), perf)):
+        # A resident interactive engine would understate memory available for the batch.
+        shutdown_cached_engines()
+    jobs = [(prof.engine or engine_name, prof, it.spoken_text) for it, prof, _ in pending_items]
+    batch_plan = plan_jobs(jobs, perf)
+    num_gpu_workers = batch_plan["workers"]
+    logger.info("Batch plan: %s", batch_plan)
+    if on_plan:
+        on_plan(batch_plan, jobs)
+    if batch_plan["reason"] == "low":
+        logger.warning("Low free VRAM. A single worker may still need additional memory.")
 
     timing.workers = num_gpu_workers
     generated_count = 0
@@ -1856,6 +1827,10 @@ def run_generation(
         item_params["inputs"] = speedlog.inputs(output_mod_dir, item.plugin, item.voice_type,
                                                   item.source_path, prof, item_params["inputs"]["model"], designed_wav)
         tts_start = time.monotonic()
+        # A stable per-line seed allows paired benchmark runs in any queue order.
+        extra = {}
+        if benchmark_seed is not None and active_engine_name == "voxcpm":
+            extra["seed"] = int(da.digest([benchmark_seed, item.key])[:8], 16)
         ok, hit = speedlog.render(
             get_engine, output_mod_dir, item.key, item_params["inputs"]["model"], perf,
             prof.reuse_duplicates, fresh=out_wav.with_suffix(".stage.json").exists(),
@@ -1873,6 +1848,7 @@ def run_generation(
             inference_timesteps=prof.inference_timesteps,
             denoise=prof.denoise,
             use_cn_anchor=effective_cn_anchor,
+            **extra,
         )
         if not ok or not out_wav.exists():
             logger.warning("TTS failed for %s", item.key)
@@ -1956,8 +1932,8 @@ def run_generation(
         producer.start()
 
         logger.info(
-            "Launching %d parallel %s GPU workers across %d items (dynamic queue, VRAM=%dMB)...",
-            num_gpu_workers, engine_name, len(ordered_dynamic), _detect_gpu_vram_mb(),
+            "Launching %d parallel %s GPU workers across %d items (%s MiB free)...",
+            num_gpu_workers, engine_name, len(ordered_dynamic), batch_plan["free_mib"],
         )
 
         work_remaining = {"n": len(ordered_dynamic)}
@@ -2028,7 +2004,7 @@ def run_generation(
         # Single-worker path: reuse warm cached engine if matching real engine & default perf
         can_reuse = (
             engine_name != "mock"
-            and not any((perf or {}).values())
+            and not any(resolve_perf(perf).values())
             and engine_name in _cached_engine_by_name
             and _cached_engine_by_name[engine_name].is_initialized()
         )
@@ -2041,6 +2017,11 @@ def run_generation(
             shutdown_cached_engines()
 
         def get_active_engine(target_engine_name: str):
+            if not single_engine_homogenous and target_engine_name not in engines_pool:
+                for cached in engines_pool.values():
+                    if hasattr(cached, "shutdown"):
+                        cached.shutdown()
+                engines_pool.clear()
             eng = engines_pool.get(target_engine_name)
             if eng is None:
                 eng = create_engine(target_engine_name, perf=perf)
@@ -2085,7 +2066,7 @@ def run_generation(
                 if (
                     ename == engine_name
                     and ename != "mock"
-                    and not any((perf or {}).values())
+                    and not any(resolve_perf(perf).values())
                     and pooled_eng.is_initialized()
                 ):
                     _cached_engine_by_name[ename] = pooled_eng
@@ -2129,6 +2110,7 @@ def run_generation(
         "recovered": len(recovered),
         "paused": paused,
         "gpu_workers": num_gpu_workers,
+        "batch_plan": batch_plan,
         "performance": timing.finish(learn=not (paused or skipped_error or failed_pack or recovered)),
     }
 

@@ -29,6 +29,7 @@ CORE_FILES = (
     "director_review.py",
     "director_cast.py",
     "director_perf.py",
+    "batch_tuning.py",
     "voice_studio.py",
     "comparison_page.py",
     "audio_fx.py",
@@ -47,6 +48,7 @@ CORE_FILES = (
     "AGENTS.md",
     "CLAUDE.md",
     "README_DLL错误解决方案.txt",
+    "docs/batch-tuning-2026-12-12.md",
 )
 
 CORE_DIRS = (
@@ -81,6 +83,8 @@ ENGINE_ADAPTER_FILES = (
 )
 
 REQUIRED_POST_STAGE = (
+    "batch_tuning.py",
+    "scripts/benchmark_report.html",
     "web_ui.py",
     "mo2_pipeline.py",
     "icv_ctl.py",
