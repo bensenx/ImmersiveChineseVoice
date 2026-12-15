@@ -2,6 +2,10 @@
 
 ## 本地配音导演 · 4.5
 
+首次使用请先运行 `install_dependencies.bat`，安装需要的语音引擎和权重。本体包不含模型。使用「全量中文转写」前，可运行 `install_qa_model.bat`，约 1.6 GB，已缓存则跳过。已有本地模型时，可将 `ICV_QA_MODEL` 指向完整的 faster-whisper 模型目录。启动工坊后在「预览与质检」复核旧包。无需单独启动 Agent。
+
+VoxCPM2 的 [官方使用指南](https://voxcpm.readthedocs.io/zh-cn/latest/usage_guide.html)列出模型默认 10 步。工坊的「沿用」保留现有设置，具体步数可因角色和入口而异。切换进程不改变步数。
+
 1. 运行 `run_web_ui.bat`，选好 MO2 目录，进入「已生成语音预览」。新批次自动回听本轮成品。旧包点「全量中文转写」，按角色、场景或风险筛选。点异常时间跳转，空格播放，A 原声、B 当前中配、C 第一版候选，上下键换句。隐藏字幕可盲听。
 2. 在「角色参考、音高与混响」中，挑无拼接、台词准确、0.6–16 秒的中配，绑定固定音色及平静、喜悦、愤怒、恐惧或悲伤样本。绑定会立即更新该插件下该角色的配方。VoxCPM 用情绪样本和对应原文进行续写，续写时不读风格指令。IndexTTS2 使用独立情绪提示。仅支持单参考的引擎会改用情绪样本。音高边界只做检查，年龄和音色描述是表演提示。
 3. 「声纹与音高」按插件和角色分组。至少四句才比较声纹，每句与其余句的平均声纹作余弦比较。跳过拼接句。换版、增删台词后重新检查。需本地 IndexTTS2 环境及 CAMPPlus 权重。中文回听需要本地 faster-whisper large-v3-turbo。疑似漏字、专名、长停顿和音色偏移都需要试听确认。
@@ -17,7 +21,7 @@
 
 | 引擎 | 单进程建议空闲 | 双进程建议空闲 | 三进程建议空闲 | 36 句建议 |
 |---|---:|---:|---:|---|
-| VoxCPM2 | 9.5 GiB | 18.5 GiB | 26 GiB | 优先双进程，4 步试音，6 步提速，10 步均衡，12 步复核难句 |
+| VoxCPM2 | 9.5 GiB | 18.5 GiB | 26 GiB | 优先自动选择进程，步数先沿用角色配方 |
 | CosyVoice3 | 4.5 GiB | 8.5 GiB | 12 GiB | 在显存预算内按实测选择，最多三进程 |
 
 表中阈值由 RTX 5090 上 17 种声线、36 句实测峰值推算，含额外余量。CosyVoice3 数据来自 GPU 主模型和 CPU 语音分词器。其他显卡、后台程序、长台词和推理环境都会影响结果。当前设备的额外用量峰值乘 1.10 再加 512 MiB 若更高，会优先采用较高值。没有实测时，自动模式下不足 24 句用一个进程，更大批次最多两个进程。
@@ -63,7 +67,7 @@ Scans your **MO2** instance (both loose files and `.bsa` archives), parses `.esp
 
 通过离线可用的 **Web UI** 一站式扫描你的 MO2 整合包（自动处理松散文件与 BSA 归档冲突），支持**免 CSV 直接解析汉化 ESP / ILSTRINGS**，同时完整支持 **DBVO（主角配音）**、**`sound/fx` 环境混音台词**、**无原声 Mod 配音工坊 (Voice Studio)**、**按角色音色实验室 (Voice Lab) 实时试听调参**、**QA 异常检测重制** 与 **一键导出 `.7z` 发布包**。100% 语音均由本地模型合成，无需任何云端 API 费用。
 
-## 🆕 v4.1 Highlights / 本次升级亮点
+## v4.1 Highlights / 历史版本亮点
 
 - **🛡️ Zero-Deadlock 4-Tier Bootstrap Installer / 零卡死四级回退安装向导 (`v4.1.0`)** — Bundles portable `Tools/uv/uv.exe` out of the box, prioritizes offline reuse of existing local Python 3.11 / root `.venv` interpreters, adds an explicit `[3] Skip standalone Python download` mode, cascades across 4 Python mirrors (`NJU astral-sh` → `Alibaba npmmirror` → `Astral Cloudflare` → `GitHub Direct` for VPN users), enforces `--python ".venv\Scripts\python.exe"` isolation, and eliminates cross-drive hardlink warnings (`UV_LINK_MODE=copy`).
 - **🌊 48 kHz Velvet Convolution Reverb & 35 ms Prefix Splice / 神魔长混响丝绒卷积与前导气口无损拼接 (`v4.1.0`)** — Automatically detects wet/reverberant spatial recordings (Daedric Lords, deities, undead crypts — even on generic `VoiceType`s), disables dry Mandarin anchor dilution, switches continuous ambient-drone voices to `VoxCPM2` Ultimate latent cloning, applies zero-pitch-shift 48 kHz parallel Velvet impulse-response convolution (`afir`), and preserves leading English laughs/sighs/`Shh!` breaths via energy-valley detection + 35 ms equal-power `cos²` crossfade.
