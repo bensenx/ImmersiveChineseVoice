@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 
 logging.basicConfig(level=logging.INFO,
@@ -56,7 +57,13 @@ def main() -> int:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info("Loading CAMPPlus on %s...", device)
-    ckpt = hf_hub_download("funasr/campplus", filename="campplus_cn_common.bin", local_files_only=True)
+    # The bundled IndexTTS2 installer uses its own cache, separate from the user's HF cache.
+    cache = Path(__file__).resolve().parents[1] / "index-tts" / "checkpoints" / "hf_cache"
+    ckpt = next((p for hub in (cache, cache / "hub")
+                 for p in sorted(hub.glob("models--funasr--campplus/snapshots/*/campplus_cn_common.bin"))
+                 if p.is_file() and p.stat().st_size > 0), None)
+    if ckpt is None:
+        ckpt = hf_hub_download("funasr/campplus", filename="campplus_cn_common.bin", local_files_only=True)
     model = CAMPPlus(feat_dim=80, embedding_size=192)
     model.load_state_dict(torch.load(ckpt, map_location="cpu"))
     model = model.to(device).eval()

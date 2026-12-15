@@ -9,6 +9,7 @@ Skill is verified before archiving.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,9 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SEVEN_ZIP = PROJECT_ROOT / "Tools" / "7-Zip" / "7z.exe"
+RELEASE_VERSION = "v" + re.search(
+    r'^version\s*=\s*"([^"]+)"', (PROJECT_ROOT / "pyproject.toml").read_text("utf-8"), re.M
+).group(1)
 
 CORE_FILES = (
     "web_ui.py",
@@ -41,6 +45,7 @@ CORE_FILES = (
     "pyproject.toml",
     "uv.lock",
     "install_dependencies.bat",
+    "install_qa_model.bat",
     "run_web_ui.bat",
     "README.md",
     "CHANGELOG.md",
@@ -54,7 +59,7 @@ CORE_FILES = (
 CORE_DIRS = (
     "web_ui",
     "mo2_integration",
-    ".agents",
+    ".agents/skills/skyrim-voice-director",
     "Tools",
     "ffmpeg",
     "YakitoriAudioConverter",
@@ -83,6 +88,24 @@ ENGINE_ADAPTER_FILES = (
 )
 
 REQUIRED_POST_STAGE = (
+    "director_audio.py",
+    "director_review.py",
+    "director_perf.py",
+    "director_cast.py",
+    "scripts/campplus_worker.py",
+    "scripts/eval_audio.py",
+    "scripts/benchmark_director.py",
+    "scripts/benchmark_report.py",
+    "web_ui/director.js",
+    "web_ui/director.css",
+    "web_ui/i18n.json",
+    "web_config.json",
+    "install_qa_model.bat",
+    "download_models.py",
+    "run_web_ui.bat",
+    "install_dependencies.bat",
+    "pyproject.toml",
+    "uv.lock",
     "batch_tuning.py",
     "scripts/benchmark_report.html",
     "web_ui.py",
@@ -101,6 +124,9 @@ REQUIRED_POST_STAGE = (
 )
 
 EXTERNAL_BINARIES = (
+    "Tools/BSArch/BSArch.exe",
+    "Tools/7-Zip/7z.exe",
+    "Tools/7-Zip/7z.dll",
     "Tools/Runalip/Runalip.exe",
     "Tools/uv/uv.exe",
     "ffmpeg/bin/ffmpeg.exe",
@@ -108,34 +134,53 @@ EXTERNAL_BINARIES = (
     "YakitoriAudioConverter/BmlFuzTools_1.0.0.0/BmlFuzEncode.exe",
 )
 
-NETDISK_GUIDE = """======================================================================
-  上古卷轴 5：天际 — Immersive Chinese Voice (v4.1) 百度网盘玩家使用指南
-======================================================================
+NETDISK_GUIDE = r"""MandarinBorn 中文语音工坊 __VERSION__　｜　上古卷轴 5 天际 SE / AE
 
-【一、快速启动（普通玩家）】
-1. 若下载了网盘内的「离线模型包」：
-   - VoxCPM2 离线包请解压至：voxcpm\\hf_cache\\
-   - IndexTTS2 离线包请解压至：index-tts\\checkpoints\\
-   - Fun-CosyVoice3 离线包请解压至：cosyvoice\\checkpoints\\Fun-CosyVoice3-0.5B\\
-   - Qwen3-TTS / VoiceDesign 铸声离线包请解压至：qwen-tts\\hf_cache\\
-2. 首次运行请双击 `install_dependencies.bat`：
-   - 本发布包已内置便携版 `Tools\\uv\\uv.exe`，无需预装 Python 即可引导；
-   - 默认选 `[1] 中国大陆用户`（支持南大/阿里/全球 CDN/GitHub 四级自动换源回退）；
-   - 若电脑已有 Python 3.10/3.11 或内网离线排障，可选 `[3] 跳过独立 Python 在线拉取`。
-3. 双击 `启动中文配音工坊.bat`（或 `run_web_ui.bat`），浏览器将自动打开图形界面！
-4. 填入你的 MO2 根目录即可扫描模组（免导出 CSV 直接解析 ESP / STRINGS / DSD，支持前导气声笑声无损拼接、魔神 48kHz 丝绒卷积长混响还原、无配音模组从零铸声与离线中英对比网页一键导出！）。
+这是工坊本体。模型权重、Python 环境、游戏和成品语音包需另备。
+已有 4.1 的玩家请先看下方「从旧版升级」，保留原安装目录作为备份。
 
-【二、Antigravity AI 配音导演全自动模式（进阶玩家）】
-1. 使用 Google Antigravity 打开本项目文件夹。
-2. 项目内置 `.agents/skills/skyrim-voice-director/SKILL.md` 技能包。
-3. 直接对 AI 说：“帮我将 MO2 中的某某模组生成最高还原度的中文配音并导出对比试听网页”，
-   Gemini 多模态引擎会自动试听原声、拦截剧本拟声误译、自动识湿还原混响、合成口型并完成质检！
-======================================================================
-"""
+一　第一次使用
+1. 将本体完整解压到可写的短路径，如 D:\MandarinBorn。7z 与 ZIP 任选一个。
+2. 双击 install_dependencies.bat，选择网络和至少一个语音引擎。可先选 VoxCPM2。
+   包内附带 uv。首次安装 Python 和依赖通常需要联网。已有离线权重可跳过模型下载。
+3. 如需视频里的「全量中文转写」，安装完依赖后双击「安装中文质检模型.bat」。
+   这一步可选，首次下载约 1.6 GB，已缓存完整权重会跳过。转写在本机运行。
+   若已有独立的 faster-whisper 模型，可将 ICV_QA_MODEL 指向含 model.bin 的模型目录。
+   「声纹与音高」另需 IndexTTS2 的运行环境和 CAMPPlus 权重。
+4. 双击「启动中文配音工坊.bat」，选择 MO2 根目录。网页操作无需另开 AI 助手。
+
+二　已有语音包怎么复核
+打开「预览与质检」，点「全量中文转写」，按「待查异常」筛选。
+点停顿标记定位，用 A 听原声、B 听当前中配、C 听第一条候选。机器提示需要人工判断。
+先改朗读稿再生成候选。采用才替换当前配音，可从历史回滚。
+多句可先存返工稿，再批量生成候选。导出时可勾选仅包含通过审核的对话。
+批量进程建议先用自动，按空闲显存与待办数规划。步数选「沿用」可保留角色设置。
+VoxCPM2 模型默认 10 步，既有角色配方可能不同。本次更新不会批量修改旧角色的步数。
+
+三　从旧版升级
+请先关闭工坊并完整备份旧目录和 MO2 内的 ChineseVoicePack_Auto（含全部 JSON）。
+建议解压到新目录，再运行安装脚本。不要跨目录搬运 .venv。
+需要保留旧设置、声线和复核历史时，可从备份复制 web_config.json、VoicePackStorage 和自定义 Input 数据。
+复核历史按 MO2 输出绝对路径区分。若更换路径，旧历史不会自动关联。
+不要用新包的空 web_config.json 覆盖旧配置，也不要把旧版程序文件盖回新版。
+
+四　已有离线权重时，按引擎放在下列目录
+VoxCPM2                  voxcpm\hf_cache\
+IndexTTS2                index-tts\checkpoints\
+Fun-CosyVoice3           cosyvoice\checkpoints\Fun-CosyVoice3-0.5B\
+Qwen3-TTS / VoiceDesign  qwen-tts\hf_cache\
+
+更多参数和本机复测方法见 README.md。可选的 AI 导演技能位于 .agents\skills\skyrim-voice-director。
+""".replace("__VERSION__", RELEASE_VERSION)
 
 
 def _ignore_junk(_dir: str, names: list[str]) -> set[str]:
     ignored = {"__pycache__", ".pytest_cache", ".git", ".venv", "hf_cache", "checkpoints", "Generated"}
+    # GUI preferences include the last output paths and machine-specific window positions.
+    if Path(_dir).name == "YakitoriAudioConverter":
+        ignored.update({"Temp", "YakitoriAudioConverter.ini"})
+    elif Path(_dir).name == "Runalip":
+        ignored.add("Runalip UI.ini")
     return {n for n in names if n in ignored or n.endswith(".pyc") or n.endswith(".log")}
 
 
@@ -160,6 +205,13 @@ def stage_release(stage_dir: Path, *, target: str = "github") -> list[str]:
         src_d = PROJECT_ROOT / dname
         if src_d.is_dir():
             shutil.copytree(src_d, stage_dir / dname, ignore=_ignore_junk, dirs_exist_ok=True)
+
+    # The maintainer's sandbox paths and permission tips do not apply to players.
+    skill = stage_dir / ".agents/skills/skyrim-voice-director/SKILL.md"
+    if skill.is_file():
+        text = skill.read_text("utf-8")
+        skill.write_text(re.sub(r"(?ms)^## Execution & Sandbox Efficiency Note\n.*?(?=^## )", "", text),
+                         encoding="utf-8")
 
     # 2b. Ensure portable `Tools/uv/uv.exe` is bundled so bare-metal users never need GitHub to bootstrap uv
     staged_uv = stage_dir / "Tools" / "uv" / "uv.exe"
@@ -211,7 +263,8 @@ def stage_release(stage_dir: Path, *, target: str = "github") -> list[str]:
     # 7. Netdisk-friendly Chinese launcher alias + guide
     if target == "netdisk":
         shutil.copy2(PROJECT_ROOT / "run_web_ui.bat", stage_dir / "启动中文配音工坊.bat")
-        (stage_dir / "百度网盘玩家必读说明.txt").write_text(NETDISK_GUIDE, encoding="utf-8")
+        shutil.copy2(PROJECT_ROOT / "install_qa_model.bat", stage_dir / "安装中文质检模型.bat")
+        (stage_dir / "百度网盘玩家必读说明.txt").write_text(NETDISK_GUIDE, encoding="utf-8-sig")
 
     # 8. Enforce strict CRLF (\r\n) on all .bat / .cmd files so Windows cmd.exe
     # never miscomputes byte seek offsets on goto/call/chcp 65001!
@@ -265,7 +318,7 @@ def build_archives(stage_dir: Path, base_name: str, out_dir: Path) -> list[Path]
         )
         built.append(archive_7z)
         subprocess.run(
-            [str(SEVEN_ZIP), "a", "-tzip", "-mx=9", str(archive_zip), f"{stage_dir}\\*"],
+            [str(SEVEN_ZIP), "a", "-tzip", "-mx=9", "-mcu=on", str(archive_zip), f"{stage_dir}\\*"],
             check=True,
         )
         built.append(archive_zip)
@@ -278,7 +331,7 @@ def build_archives(stage_dir: Path, base_name: str, out_dir: Path) -> list[Path]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build GitHub or Baidu Netdisk release packages")
     parser.add_argument("--target", choices=["github", "netdisk"], default="github")
-    parser.add_argument("--version", default="v4.5.0")
+    parser.add_argument("--version", default=RELEASE_VERSION)
     parser.add_argument("--stage-only", action="store_true", help="Stage and verify without compressing")
     parser.add_argument("--allow-missing-binaries", action="store_true")
     args = parser.parse_args(argv)

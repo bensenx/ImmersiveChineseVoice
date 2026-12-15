@@ -202,7 +202,9 @@ def audit_usability_and_hygiene() -> dict:
     # 4. Root directory clutter count (legacy .bat, stale .log, stray nul)
     legacy_bats = [
         p.name for p in PROJECT_ROOT.glob("*.bat")
-        if p.name.lower() not in ("run_web_ui.bat", "install_dependencies.bat", "create_release_package.bat")
+        if p.name.lower() not in (
+            "run_web_ui.bat", "install_dependencies.bat", "install_qa_model.bat", "create_release_package.bat"
+        )
     ]
     stale_logs = [p.name for p in PROJECT_ROOT.glob("*.log")]
     stray_nul = "nul" in {p.name.lower() for p in PROJECT_ROOT.iterdir()}

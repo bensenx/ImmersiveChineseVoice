@@ -267,3 +267,47 @@ def test_release_staging_includes_indextts_readme_and_strict_crlf_bats(tmp_path)
     assert errors == []
     assert (stage / "index-tts" / "README.md").is_file()
     assert (stage / "voxcpm" / "setup_env.bat").is_file()
+    from scripts.build_release import RELEASE_VERSION
+    guide = (stage / "百度网盘玩家必读说明.txt").read_text("utf-8-sig")
+    assert RELEASE_VERSION in guide and "安装中文质检模型.bat" in guide
+    assert (stage / "安装中文质检模型.bat").read_bytes() == (stage / "install_qa_model.bat").read_bytes()
+    assert not (stage / ".agents/rules").exists()
+    assert not (stage / "YakitoriAudioConverter/Temp").exists()
+    assert not (stage / "YakitoriAudioConverter/YakitoriAudioConverter.ini").exists()
+    assert not (stage / "Tools/Runalip/Runalip UI.ini").exists()
+    assert (stage / "web_config.json").read_text().strip() == "{}"
+    assert (stage / "web_ui/director.js").is_file()
+
+
+def test_qa_download_and_offline_discovery(tmp_path, monkeypatch):
+    import director_audio as audio
+    import download_models as models
+
+    monkeypatch.delenv("ICV_QA_MODEL", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    cache = models._default_cache("qa")
+    model = cache / ("models--" + models.QA_REPO.replace("/", "--")) / "snapshots" / "rev"
+    model.mkdir(parents=True)
+    (model / "model.bin").write_bytes(b"stub")
+    assert not models._is_present("qa", cache)
+    def fake_download(*, repo_id, cache_dir, allow_patterns):
+        assert repo_id == models.QA_REPO and Path(cache_dir) == tmp_path
+        for filename in allow_patterns:
+            (model / filename).write_bytes(b"stub")
+        return str(model)
+    monkeypatch.setattr(models, "snapshot_download", fake_download)
+    models._download_qa(cache)
+    assert models._is_present("qa", cache)
+    assert audio.local_model() == model
+
+
+@pytest.mark.parametrize("sub", ["", "hub"])
+def test_download_cache_layouts(tmp_path, sub):
+    import download_models as models
+
+    rev = tmp_path / sub / "models--openbmb--VoxCPM2" / "snapshots" / "rev"
+    rev.mkdir(parents=True)
+    (rev / "model.safetensors").touch()
+    assert not models._is_present("voxcpm", tmp_path)
+    (rev / "model.safetensors").write_bytes(b"stub")
+    assert models._is_present("voxcpm", tmp_path)

@@ -26,10 +26,13 @@ except ImportError:
     from huggingface_hub import snapshot_download, hf_hub_download  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+QA_REPO = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+QA_FILES = ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")
 
 
 def _default_cache(engine: str) -> Path:
     return {
+        "qa": Path(os.getenv("HF_HUB_CACHE") or Path(os.getenv("HF_HOME") or Path.home()/".cache/huggingface")/"hub"),
         "voxcpm": PROJECT_ROOT / "voxcpm" / "hf_cache",
         "qwen": PROJECT_ROOT / "qwen-tts" / "hf_cache",
         "qwen_design": PROJECT_ROOT / "qwen-tts" / "hf_cache",
@@ -40,19 +43,27 @@ def _default_cache(engine: str) -> Path:
 
 
 def _hub_cache_ready(cache_dir: Path, org: str, name: str) -> bool:
-    snapshots = cache_dir / "hub" / f"models--{org}--{name}" / "snapshots"
-    if not snapshots.is_dir():
-        return False
-    for rev in snapshots.iterdir():
-        if rev.is_dir() and any(
-            f.is_file() and f.suffix.lower() in (".safetensors", ".bin")
-            for f in rev.iterdir()
-        ):
-            return True
-    return False
+    # The installer downloads directly into cache_dir; portable packs may include hub/.
+    return any(
+        f.is_file() and f.stat().st_size > 0 and f.suffix.lower() in (".safetensors", ".bin")
+        for hub in (cache_dir, cache_dir / "hub")
+        for f in hub.glob(f"models--{org}--{name}/snapshots/*/*")
+    )
+
+
+def _qa_ready(snapshot: Path) -> bool:
+    return all((snapshot / name).is_file() and (snapshot / name).stat().st_size > 0 for name in QA_FILES)
+
+
+def _download_qa(cache_dir: Path, source: str = "auto") -> None:
+    path = snapshot_download(repo_id=QA_REPO, cache_dir=str(cache_dir), allow_patterns=list(QA_FILES))
+    if not _qa_ready(Path(path)):
+        raise RuntimeError("中文转写模型文件不完整，请重试。")
 
 
 def _is_present(engine: str, cache_dir: Path) -> bool:
+    if engine == "qa":
+        return any(_qa_ready(p) for p in cache_dir.glob("models--" + QA_REPO.replace("/", "--") + "/snapshots/*"))
     if engine == "voxcpm":
         return (
             _hub_cache_ready(cache_dir, "openbmb", "VoxCPM2")
@@ -158,6 +169,7 @@ def _download_indextts2(cache_dir: Path, source: str = "auto") -> None:
 
 
 _DISPATCH = {
+    "qa": _download_qa,
     "voxcpm": _download_voxcpm,
     "indextts2": _download_indextts2,
     "cosyvoice3": _download_cosyvoice3,
@@ -168,7 +180,7 @@ _DISPATCH = {
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Download TTS engine model weights.")
+    p = argparse.ArgumentParser(description="Download TTS or Chinese QA model weights.")
     p.add_argument("--engine", required=True, choices=list(_DISPATCH.keys()))
     p.add_argument("--cache-dir", default=None, help="Override default cache path.")
     p.add_argument(
