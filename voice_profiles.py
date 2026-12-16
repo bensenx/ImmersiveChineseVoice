@@ -11,6 +11,8 @@ import json
 import re
 from pathlib import Path
 
+from utils import StateFileError, read_state
+
 VOICE_PROFILES_FILENAME = "voice_profiles.json"
 
 VALID_REFERENCE_MODES = ("auto", "voice_bank", "per_line", "designed")
@@ -134,16 +136,14 @@ class VoiceProfileStore:
     def load(cls, output_mod_dir: Path) -> "VoiceProfileStore":
         path = Path(output_mod_dir) / VOICE_PROFILES_FILENAME
         store = cls(path)
-        if not path.exists():
-            return store
+        raw = read_state(path)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
             store.default_profile = VoiceProfile.from_dict(raw.get("default"))
             for k, v in (raw.get("profiles") or {}).items():
                 store.profiles[k.lower()] = VoiceProfile.from_dict(v)
             store.pronunciation_overrides = dict(raw.get("pronunciation_overrides") or {})
-        except (OSError, ValueError, TypeError):
-            pass
+        except (AttributeError, ValueError, TypeError) as exc:
+            raise StateFileError(f"{path} 中的角色配方无效（{exc}）。请修复该文件，或改名备份后重试。") from exc
         return store
 
     def save(self) -> None:

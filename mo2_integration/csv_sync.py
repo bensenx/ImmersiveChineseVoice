@@ -3,6 +3,7 @@ used by the CLI pipeline, preserving any pre-existing manual entries."""
 from __future__ import annotations
 
 import csv
+import io
 from pathlib import Path
 
 from mo2_integration.user_selections import UserSelections
@@ -26,16 +27,23 @@ def _read_existing(path: Path) -> tuple[list[str], dict[str, dict]]:
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         fieldnames = list(reader.fieldnames or [])
-        rows = {_row_tuple_key(row): row for row in reader if row.get("File Name")}
+        rows = {}
+        for n, row in enumerate(reader):
+            extra = row.pop(None, None)
+            if extra:
+                # An unquoted comma split the last column. Put the text back together.
+                row[fieldnames[-1]] = ",".join([row[fieldnames[-1]] or "", *extra])
+            rows[_row_tuple_key(row) if row.get("File Name") else f"\0{n}"] = row
     return fieldnames, rows
 
 
 def _write(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\r\n")
-        writer.writeheader()
-        writer.writerows(rows)
+    from director_audio import atomic_write
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\r\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write(path, buf.getvalue().encode("utf-8-sig"))
 
 
 def sync_selections_to_csv(
@@ -47,6 +55,7 @@ def sync_selections_to_csv(
     # --- Special.csv (skips) ---
     existing_fields, existing = _read_existing(special_csv)
     fields = existing_fields or list(SPECIAL_HEADERS)
+    fields += [h for h in SPECIAL_HEADERS[:4] if h not in fields]
 
     for key, entry in list(selections._skipped.items()):
         p, vt, bare_stem = split_voice_key(key)
@@ -64,6 +73,7 @@ def sync_selections_to_csv(
     # --- Whitelist.csv (force generate) ---
     existing_fields, existing = _read_existing(whitelist_csv)
     fields = existing_fields or list(WHITELIST_HEADERS)
+    fields += [h for h in WHITELIST_HEADERS if h not in fields]
 
     for key, entry in list(selections._force.items()):
         p, vt, bare_stem = split_voice_key(key)

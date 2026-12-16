@@ -30,7 +30,7 @@ import wave
 from pathlib import Path
 
 from audio_fx import analyze_wav_acoustics
-from utils import PROJECT_ROOT, convert_audio_to_wav
+from utils import PROJECT_ROOT, StateFileError, check_path_part, convert_audio_to_wav
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +318,8 @@ class DesignedVoiceStore:
         self.library_dir = Path(library_dir or DEFAULT_DESIGN_LIBRARY_DIR)
         self.index_path = self.library_dir / DESIGN_LIBRARY_INDEX
         self.voices: dict[str, DesignedVoice] = {}
+        #: Entries whose WAV is missing right now, e.g. an unplugged drive. Kept on save.
+        self._unavailable: list[dict] = []
 
     @classmethod
     def load(cls, library_dir: Path | None = None) -> "DesignedVoiceStore":
@@ -331,7 +333,11 @@ class DesignedVoiceStore:
                 for entry in items:
                     if not isinstance(entry, dict) or not entry.get("voice_id"):
                         continue
-                    dv = DesignedVoice.from_dict(entry)
+                    try:
+                        dv = DesignedVoice.from_dict(entry)
+                    except TypeError:
+                        store._unavailable.append(entry)
+                        continue
                     # Resolve relative filename inside library_dir if moved across drives
                     wp = Path(dv.wav_path)
                     if not wp.is_file():
@@ -340,15 +346,18 @@ class DesignedVoiceStore:
                             dv.wav_path = str(local_candidate)
                     if Path(dv.wav_path).is_file():
                         store.voices[dv.voice_id] = dv
-        except (OSError, ValueError, TypeError) as exc:
-            logger.warning("Could not parse designed voice library %s: %s", store.index_path, exc)
+                    else:
+                        store._unavailable.append(entry)
+        except (ValueError, TypeError) as exc:
+            raise StateFileError(f"声线库索引已损坏：{store.index_path}（{exc}）。请修复，或改名备份后重试。") from exc
         return store
 
     def save(self) -> None:
         self.library_dir.mkdir(parents=True, exist_ok=True)
         ordered = sorted(self.voices.values(), key=lambda v: v.created_at or "", reverse=True)
-        payload = {"voices": [v.to_dict() for v in ordered]}
-        self.index_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        kept = [e for e in self._unavailable if e.get("voice_id") not in self.voices]
+        from director_audio import save_json
+        save_json(self.index_path, {"voices": [v.to_dict() for v in ordered] + kept})
 
     def list_voices(self) -> list[DesignedVoice]:
         return sorted(self.voices.values(), key=lambda v: v.created_at or "", reverse=True)
@@ -380,7 +389,7 @@ class DesignedVoiceStore:
         voice_id: str | None = None,
     ) -> DesignedVoice:
         self.library_dir.mkdir(parents=True, exist_ok=True)
-        vid = (voice_id or "").strip() or _slugify_id(name or archetype_id or "voice")
+        vid = check_path_part((voice_id or "").strip(), "声线 ID") or _slugify_id(name or archetype_id or "voice")
         dst_wav = self.library_dir / f"{vid}.wav"
         stats = polish_seed_wav(Path(src_wav), dst_wav)
         if stats is None or not dst_wav.is_file():

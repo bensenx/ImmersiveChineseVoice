@@ -9,17 +9,22 @@ from __future__ import annotations
 import argparse
 import csv as _csv
 from datetime import datetime, timezone
+import ipaddress
 import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import threading
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from flask_socketio import SocketIO
 
+import director_audio as da
 import director_review as review
 from audio_fx import detect_leading_burst_split
 from filter_logic import BLOCKED_TEXTS, diagnose_tts_script_line, load_blocklist, should_skip_voice
@@ -104,11 +109,45 @@ app = Flask(__name__, static_folder=str(WEB_UI_DIR), static_url_path="")
 app.config["SECRET_KEY"] = "change-me-not-exposed-locally"
 socketio = SocketIO(
     app,
-    cors_allowed_origins="*",
     async_mode="gevent",
     ping_timeout=120,
     ping_interval=25,
 )
+
+
+class LocalOnly:
+    """Reject requests other websites make to this app through the user's browser.
+
+    An Origin that differs from the Host is a foreign page. A Host that is a domain name
+    is DNS rebinding, because players open the page by address or as localhost.
+    """
+
+    def __init__(self, wsgi):
+        self.wsgi = wsgi
+
+    @staticmethod
+    def allowed(host, origin):
+        name = urlsplit("//" + host).hostname or ""
+        if name not in ("localhost", socket.gethostname().lower()):
+            try:
+                ipaddress.ip_address(name)
+            except ValueError:
+                return False
+        return origin is None or urlsplit(origin).netloc.lower() == host.lower()
+
+    def __call__(self, environ, start_response):
+        try:
+            ok = self.allowed(environ.get("HTTP_HOST", ""), environ.get("HTTP_ORIGIN"))
+        except ValueError:
+            ok = False
+        if ok:
+            return self.wsgi(environ, start_response)
+        start_response("403 Forbidden", [("Content-Type", "text/plain; charset=utf-8")])
+        return ["请通过 http://127.0.0.1 打开配音工坊。".encode()]
+
+
+# Outside the Socket.IO middleware, so it covers HTTP, polling and WebSocket alike.
+app.wsgi_app = LocalOnly(app.wsgi_app)
 
 
 def _load_config() -> dict:
@@ -121,7 +160,7 @@ def _load_config() -> dict:
 
 
 def _save_config(cfg: dict) -> None:
-    WEB_CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    da.save_json(WEB_CONFIG_PATH, cfg)
 
 
 def _hf_model_present(engine_cache: Path, repo_dir_name: str) -> bool:
@@ -661,7 +700,7 @@ def api_qa():
 def api_pack_archive():
     body = request.get_json(silent=True) or {}
     mo2_path = (body.get("mo2_path") or "").strip()
-    archive_name = (body.get("archive_name") or "").strip()
+    archive_name = Path((body.get("archive_name") or "").strip()).name
     plugins = body.get("plugins") or None
     if not mo2_path:
         return jsonify({"ok": False, "message": "Missing mo2_path"}), 400
@@ -1185,6 +1224,14 @@ def on_build_voice_list(data):
 
 @socketio.on("start_process")
 def on_start_process(data):
+    try:
+        _start_process(data)
+    except Exception as exc:
+        logger.exception("Could not start generation")
+        socketio.emit("error", {"message": str(exc), "recoverable": False})
+
+
+def _start_process(data):
     if review.LOCK.locked():
         socketio.emit("error", {"message": "已有批量配音或复核任务正在运行，请稍后重试", "recoverable": True})
         return
@@ -1211,6 +1258,11 @@ def on_start_process(data):
         saved = SessionState.load(mo2_path / "mods" / OUTPUT_MOD_NAME / "_session_state.json")
         if saved:
             selected_mods = saved.selected_mods
+            chosen = saved.selection
+            if chosen:
+                csv_raw = chosen.get("csv_path")
+                vanilla_bsas, bsa_mods, dbvo_mods, fx_mods = (
+                    chosen.get(k, []) for k in ("vanilla_bsas", "bsa_mods", "dbvo_mods", "fx_mods"))
 
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1249,6 +1301,12 @@ def on_start_process(data):
         user_selections=user_sel,
     )
 
+    if saved and not saved.selection and set(saved.work_list) - {w.key for w in work}:
+        # Before 4.5.1 only loose mods were stored. Finishing now would silently drop the rest.
+        socketio.emit("error", {"message": "这份旧进度没有记录 BSA、原版、DBVO 或音效 Mod 的勾选。"
+                                           "请重新勾选后开始生成，已完成的台词会自动跳过。", "recoverable": False})
+        return
+
     engine_name = _resolve_engine()
     perf = _load_config().get("perf")
 
@@ -1261,9 +1319,7 @@ def on_start_process(data):
     started_at = saved.started_at if saved else datetime.now(timezone.utc).isoformat()
 
     already_done = {w.key for w in work} - {w.key for w in todo}
-    for done_key in already_done:
-        if done_key not in completed_files:
-            completed_files.append(done_key)
+    completed_files.extend(sorted(already_done.difference(completed_files)))
 
     session = SessionState(
         path=state_path,
@@ -1273,8 +1329,11 @@ def on_start_process(data):
         completed_files=completed_files,
         selected_mods=selected_mods,
         started_at=started_at,
+        selection=dict(csv_path=csv_raw, vanilla_bsas=vanilla_bsas, bsa_mods=bsa_mods,
+                       dbvo_mods=dbvo_mods, fx_mods=fx_mods),
     )
     session.save()
+    last_saved = time.monotonic()
 
     _active_session["state"] = session
     _active_session["pause_requested"] = False
@@ -1308,8 +1367,12 @@ def on_start_process(data):
         })
 
     def verified_cb(key):
+        nonlocal last_saved
         session.mark_complete(key)
-        session.save()
+        # The manifest is the real record. Rewriting the whole session per line costs tens of GB.
+        if time.monotonic() - last_saved > 3:
+            session.save()
+            last_saved = time.monotonic()
         count = len(session.completed_files)
         if count % 10 == 0 or count == len(all_keys):
             socketio.emit("verified", {"done": count, "total": len(all_keys)})
@@ -1334,10 +1397,13 @@ def on_start_process(data):
                 should_pause=should_pause,
                 engine_name=engine_name,
                 perf=perf,
+                reference_pool=work,
             )
             if summary["paused"] or summary["skipped_error"]:
                 if summary["skipped_error"]:
-                    socketio.emit("error", {"message": f"{summary['skipped_error']} 条失败，保留原文件和可恢复进度", "recoverable": True})
+                    first = next(iter(summary.get("errors") or []), None)
+                    detail = f"。首条：{first['key']}（{first['message']}）" if first else ""
+                    socketio.emit("error", {"message": f"{summary['skipped_error']} 条失败，保留原文件和可恢复进度{detail}", "recoverable": True})
                 session.pause()
                 socketio.emit("paused", {
                     "completed": len(session.completed_files),
@@ -1557,8 +1623,6 @@ def on_check_resume(data):
 
 
 def _find_available_port(host: str, preferred_port: int, max_tries: int = 20) -> int:
-    import socket
-
     for offset in range(max_tries):
         candidate = preferred_port + offset
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

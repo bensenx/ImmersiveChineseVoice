@@ -119,7 +119,10 @@ REQUIRED_POST_STAGE = (
     ".agents/skills/skyrim-voice-director/SKILL.md",
     "voxcpm/worker.py",
     "index-tts/worker.py",
+    "index-tts/pyproject.toml",
+    "index-tts/indextts/infer_v2.py",
     "cosyvoice/worker.py",
+    "cosyvoice/CosyVoice/cosyvoice/cli/cosyvoice.py",
     "qwen-tts/worker.py",
 )
 

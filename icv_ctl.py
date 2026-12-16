@@ -468,6 +468,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         output_mod_dir=out_dir,
         perf=perf,
         engine_name=engine_name,
+        reference_pool=work,
     )
     summary["skipped_before_run"] = skipped
     summary["output_dir"] = str(out_dir)

@@ -6,7 +6,6 @@ from functools import lru_cache
 import logging
 import math
 from pathlib import Path
-import re
 import threading
 import time
 import wave
@@ -21,7 +20,12 @@ HISTORY_LOCK = threading.Lock()
 log = logging.getLogger(__name__)
 
 
+# Raise an engine's number only when a code change alters its audio enough to redo finished lines.
+ENGINE_REVISION = {"voxcpm": 1, "qwen": 1, "qwen_design": 1, "cosyvoice3": 1, "indextts2": 1, "fish": 1}
+
+
 def model_id(engine):
+    """Identify the weights by name and size. App updates, moves and copies keep finished work valid."""
     folder, repo = {
         "voxcpm": ("voxcpm", "openbmb--VoxCPM2"),
         "qwen": ("qwen-tts", "Qwen--Qwen3-TTS-12Hz-1.7B-Base"),
@@ -37,12 +41,9 @@ def model_id(engine):
     stamps = []
     if weights:
         for path in sorted(weights.glob("*")):
-            if path.is_file():
-                stat = path.stat()
-                stamps.append((path.name, stat.st_size, stat.st_mtime_ns))
-    return da.digest([engine, str(weights), stamps, [
-        da.fingerprint(p) for p in (home/"worker.py", home/"indextts"/"infer_v2.py", ROOT/"tts_engine.py")
-        if p.is_file()]])
+            if path.suffix.lower() in (".safetensors", ".bin", ".pt", ".pth") and path.is_file():
+                stamps.append((path.name, path.stat().st_size))
+    return f"{engine}:r{ENGINE_REVISION[engine]}:{da.digest(stamps)[:16]}"
 
 
 @lru_cache(maxsize=512)
@@ -58,18 +59,16 @@ def content(path):
     return _content(p, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def bank_path(root, plugin, vt):
-    safe = re.sub(r'[<>:"/\\|?*]', "_", vt or "_default")
-    return Path(root)/"_voice_bank"/(plugin or "_root")/(safe+".wav")
-
-
-def inputs(root, plugin, vt, source, profile, model, designed=None):
+def inputs(source, profile, model, designed=None):
     ref = profile.custom_ref_path or designed
     if profile.acting_refs.get("base"):
-        ref = None  # fingerprint is already in the profile signature
+        reference = None  # fingerprint is already in the profile signature
     elif not ref and profile.reference_mode in ("auto", "voice_bank") and profile.cloning_mode != "ultimate":
-        ref = bank_path(root, plugin, vt)
-    return dict(model=model, source=content(source), reference=content(ref),
+        # The automatic bank is derived data. Its selected clips are in the profile signature.
+        reference = "bank"
+    else:
+        reference = content(ref)
+    return dict(model=model, source=content(source), reference=reference,
                 line_emotion=profile.use_line_emotion, alpha=profile.emotion_alpha)
 
 

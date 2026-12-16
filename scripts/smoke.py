@@ -27,6 +27,7 @@ import argparse
 import logging
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import traceback
@@ -86,7 +87,8 @@ def install_tool_stubs() -> None:
             return False
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(b"FUZE" + wav_path.read_bytes()[:64])
+        lip = Path(lip_path).read_bytes() if lip_path and Path(lip_path).is_file() else b""
+        output_path.write_bytes(struct.pack("<4sII", b"FUZE", 1, len(lip)) + lip + wav_path.read_bytes())
         return True
 
     mo2_pipeline.run_runalip = fake_run_runalip

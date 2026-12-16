@@ -41,7 +41,7 @@ from director_perf import generate_audible
 from audio_fx import apply_vocal_fx_preset, normalize_to_target_dbfs
 from tts_engine import DEFAULT_ENGINE, create_engine
 from utils import (
-    GenerationManifest, convert_audio_to_wav, get_pinyin_text, run_runalip,
+    GenerationManifest, check_path_part, convert_audio_to_wav, get_pinyin_text, run_runalip,
 )
 from voice_bank import build_bank_from_files, build_voice_bank
 from voice_profiles import get_skyrim_pinyin
@@ -205,6 +205,8 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
     """
     from mo2_pipeline import _get_engine, shutdown_cached_engines
 
+    check_path_part(job.plugin, "插件名")
+    check_path_part(job.voice_type, "语音类型")
     results: list[StudioResult] = []
     todo: list[StudioLine] = []
     for line in job.lines:
@@ -271,12 +273,28 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
         engines = []
         single = _get_engine(job.engine_name) if workers == 1 else None
 
+        deferred: list[StudioLine] = []
+
         def render_line(line):
-            if single is None and not hasattr(local, "engine"):
-                local.engine = create_engine(job.engine_name, perf=perf)
-                engines.append(local.engine)
-                local.engine.initialize()
-            engine = single if single is not None else local.engine
+            if getattr(local, "failed", False):
+                deferred.append(line)
+                return None
+            engine = single
+            try:
+                if engine is None:
+                    if not hasattr(local, "engine"):
+                        local.engine = create_engine(job.engine_name, perf=perf)
+                        engines.append(local.engine)
+                    engine = local.engine
+                if not engine.is_initialized():
+                    engine.initialize()  # First use, or stopped after a timeout.
+            except Exception as exc:
+                logger.warning("TTS worker could not start: %s", exc)
+                if single is None:
+                    local.failed = True
+                    deferred.append(line)
+                    return None
+                return StudioResult(line.file_name, line.text, error=f"TTS 异常：{exc}")
             out_wav = wav_dir / f"{line.stem}.wav"
             base = dict(reference_audio=str(ref_for_tts), text=line.text,
                         output_path=str(out_wav), speed=job.speed)
@@ -302,8 +320,10 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
                 logger.warning("TTS raised for %s: %s", line.file_name, exc)
                 return StudioResult(line.file_name, line.text, error=f"TTS 异常：{exc}")
 
-        def collect(outputs):
-            for n, (line, result) in enumerate(zip(todo, outputs), 1):
+        def collect(outputs, lines=todo):
+            for n, (line, result) in enumerate(zip(lines, outputs), 1):
+                if result is None:
+                    continue
                 if progress:
                     progress("tts", n, len(todo), line.file_name)
                 if isinstance(result, StudioResult):
@@ -320,6 +340,11 @@ def synthesize(job: StudioJob, *, progress=None) -> list[StudioResult]:
             finally:
                 for engine in engines:
                     engine.shutdown()
+            if deferred:
+                # One model fits even when two did not.
+                single = _get_engine(job.engine_name)
+                retry = list(deferred)
+                collect(map(render_line, retry), retry)
 
         if generated:
             if progress:

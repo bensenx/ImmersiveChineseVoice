@@ -12,12 +12,54 @@ import csv
 import json
 import hashlib
 import shutil
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# ============ User State Files ============
+
+class StateFileError(ValueError):
+    """A state file exists but cannot be parsed. Saving over it would destroy user edits."""
+
+
+def read_state(path):
+    """Read a JSON object. Missing means empty, damaged means stop.
+
+    Treating a damaged file as empty loses everything in it on the next save, and a
+    batch would run with default voices in the meantime.
+    """
+    path = Path(path)
+    for attempt in range(5):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            break
+        except FileNotFoundError:
+            return {}
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+        except ValueError as exc:
+            raise StateFileError(
+                f"{path} 内容已损坏（{exc}）。为避免覆盖其中的设置已停止操作，请修复该文件，或改名备份后重试。"
+            ) from exc
+    if not isinstance(data, dict):
+        raise StateFileError(f"{path} 格式不正确。请修复该文件，或改名备份后重试。")
+    return data
+
+
+def check_path_part(value, label="名称"):
+    """Plugin, voice type and stem are single folder or file names, never paths."""
+    text = str(value or "")
+    if text.strip() in (".", "..") or re.search(r'[<>:"/\\|?*\x00-\x1f]', text):
+        raise ValueError(f"{label}含有非法字符：{text!r}")
+    return text
+
 
 # ============ Path Resolution ============
 
@@ -433,7 +475,7 @@ class GenerationManifest:
     output is missing.
 
     Manifest file: Output_CN/generation_manifest.json
-    Uses a lockfile to prevent concurrent corruption.
+    Saves take an exclusive lockfile and merge, so concurrent writers keep each other's entries.
 
     Key format is ``plugin/voice_type/stem`` (lowercased) — build one with
     :meth:`make_key`. An older Web-UI-only code path wrote bare stems with a
@@ -447,6 +489,9 @@ class GenerationManifest:
         self._entries = {}
         self._legacy_by_stem = {}
         self._dirty = False
+        self._changed = set()
+        self._removed = set()
+        self._disk_stamp = None
         self._load()
 
     @staticmethod
@@ -459,37 +504,53 @@ class GenerationManifest:
         """
         return f"{plugin}/{voice_type}/{Path(stem).stem}".lower()
 
-    def _acquire_lock(self):
-        """Acquire a simple file lock. Warns if another process holds it."""
-        try:
-            if self._lock_path.exists():
-                lock_age = time.time() - self._lock_path.stat().st_mtime
-                if lock_age < 300:  # Lock younger than 5 minutes
-                    logger.warning(f"Manifest lock exists (age: {lock_age:.0f}s). Another process may be running.")
-                else:
-                    logger.warning(f"Stale manifest lock found (age: {lock_age:.0f}s), removing.")
-            self._lock_path.write_text(str(os.getpid()))
-        except OSError as e:
-            logger.warning(f"Could not acquire manifest lock: {e}")
+    _save_lock = threading.Lock()
 
-    def _release_lock(self):
-        """Release the file lock."""
+    @contextmanager
+    def _exclusive(self):
+        """One writer at a time across threads and processes. Break locks left by a killed run."""
+        with self._save_lock:
+            deadline = time.monotonic() + 20
+            fd = None
+            while fd is None:
+                try:
+                    fd = os.open(self._lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except (FileExistsError, PermissionError):
+                    try:
+                        stale = time.time() - self._lock_path.stat().st_mtime > 15
+                    except OSError:
+                        stale = False
+                    if stale or time.monotonic() > deadline:
+                        logger.warning("Removing stale manifest lock: %s", self._lock_path)
+                        try:
+                            self._lock_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    if time.monotonic() > deadline + 5:
+                        raise
+                    time.sleep(0.05)
+            try:
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                yield
+            finally:
+                try:
+                    self._lock_path.unlink(missing_ok=True)
+                except OSError as e:
+                    logger.debug(f"Could not release manifest lock: {e}")
+
+    def _stamp(self):
         try:
-            if self._lock_path.exists():
-                self._lock_path.unlink()
-        except OSError as e:
-            logger.debug(f"Could not release manifest lock: {e}")
+            st = self._path.stat()
+            return st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
 
     def _load(self):
-        if self._path.exists():
-            try:
-                with open(self._path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                self._entries = data.get("entries", {})
-                logger.info(f"Manifest loaded: {len(self._entries)} entries")
-            except Exception as e:
-                logger.warning(f"Failed to load manifest, starting fresh: {e}")
-                self._entries = {}
+        self._disk_stamp = self._stamp()
+        self._entries = read_state(self._path).get("entries", {})
+        if self._entries:
+            logger.info(f"Manifest loaded: {len(self._entries)} entries")
         self._reindex_legacy()
 
     def _reindex_legacy(self):
@@ -503,18 +564,30 @@ class GenerationManifest:
         }
 
     def save(self):
-        """Persist manifest to disk with lock protection."""
+        """Merge this instance's changes into the file, keeping entries written by others."""
         if not self._dirty:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._acquire_lock()
-        try:
-            data = {"entries": self._entries}
+        with self._exclusive():
+            stamp = self._stamp()
+            if stamp is not None and stamp != self._disk_stamp:
+                entries = read_state(self._path).get("entries", {})
+                for key in self._removed:
+                    entries.pop(key, None)
+                entries.update({k: self._entries[k] for k in self._changed if k in self._entries})
+                self._entries = entries
+                self._reindex_legacy()
             from director_audio import save_json
-            save_json(self._path, data)
+            save_json(self._path, {"entries": self._entries})
+            self._disk_stamp = self._stamp()
+            self._changed.clear()
+            self._removed.clear()
             self._dirty = False
-        finally:
-            self._release_lock()
+
+    def _touch(self, key, removed=False):
+        (self._removed if removed else self._changed).add(key)
+        (self._changed if removed else self._removed).discard(key)
+        self._dirty = True
 
     @staticmethod
     def _text_hash(text):
@@ -538,6 +611,30 @@ class GenerationManifest:
             str(k): (round(v, 3) if isinstance(v, float) else v)
             for k, v in sorted(params.items())
         }
+
+    @staticmethod
+    def _same_params(recorded, wanted):
+        """Compare settings while honouring entries written by earlier versions."""
+        recorded, wanted = dict(recorded), dict(wanted)
+        if recorded.pop("manual", False):
+            # A line the user regenerated and kept. Batch-wide speed settings must not replace it.
+            from tts_engine import DEFAULT_PERF
+            for name in ("steps", *DEFAULT_PERF):
+                recorded.pop(name, None)
+                wanted.pop(name, None)
+        if "inputs" not in recorded:
+            # Old entries have no source/model fingerprint. Upgrade on the next real edit.
+            wanted.pop("inputs", None)
+        elif "inputs" in wanted:
+            old, new = dict(recorded["inputs"]), dict(wanted["inputs"])
+            if re.fullmatch(r"[0-9a-f]{64}", str(old.get("model"))):
+                # 4.5.0 hashed source code and file dates here, so any app update looked like a new model.
+                old["model"] = new.get("model")
+            if new.get("reference") == "bank":
+                # 4.5.0 stored the audio hash of the automatic bank, which changed between runs.
+                old["reference"] = "bank"
+            recorded["inputs"], wanted["inputs"] = old, new
+        return recorded == wanted
 
     def _legacy_lookup(self, key, chinese_text):
         """Find a pre-upgrade entry for `key`, if its text still matches.
@@ -582,10 +679,7 @@ class GenerationManifest:
             # grounds for regenerating work that is already on disk.
             recorded = entry.get("params")
             wanted = self._normalize_params(params)
-            if recorded is not None and wanted is not None and "inputs" not in recorded:
-                # Old entries have no source/model fingerprint. Upgrade on the next real edit.
-                wanted.pop("inputs", None)
-            if recorded is not None and wanted is not None and recorded != wanted:
+            if recorded is not None and wanted is not None and not self._same_params(recorded, wanted):
                 return True
         else:
             if self._legacy_lookup(key, chinese_text) is None:
@@ -611,7 +705,7 @@ class GenerationManifest:
             "params": self._normalize_params(params),
             "timestamp": time.time(),
         }
-        self._dirty = True
+        self._touch(key)
 
     def get_text(self, key: str) -> str | None:
         """Return stored Chinese dialogue text for `key` if recorded in manifest."""
@@ -624,10 +718,11 @@ class GenerationManifest:
         """Attach recovered `chinese_text` to an existing manifest entry without altering hashes."""
         if not chinese_text:
             return False
-        entry = self._entries.get(key) or self._entries.get(key.lower())
+        key = key if key in self._entries else key.lower()
+        entry = self._entries.get(key)
         if entry is not None and not entry.get("text"):
             entry["text"] = chinese_text
-            self._dirty = True
+            self._touch(key)
             return True
         return False
 
@@ -642,7 +737,8 @@ class GenerationManifest:
             removed = True
         if removed:
             self._reindex_legacy()
-            self._dirty = True
+            self._touch(key, removed=True)
+            self._touch(stem, removed=True)
         return removed
 
     def stats(self):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import csv
+import functools
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
@@ -57,11 +58,13 @@ from tts_engine import DEFAULT_ENGINE, create_engine, resolve_perf
 from utils import (
     GenerationManifest,
     PROJECT_ROOT,
+    check_path_part,
     convert_audio_to_wav,
     fast_audio_duration_seconds,
     get_audio_duration,
     get_pinyin_text,
     make_voice_key,
+    read_state,
     run_runalip,
 )
 from voice_bank import build_bank_from_files
@@ -642,19 +645,25 @@ def _lookup_3tuple_or_stem(mapping: dict[str, str], plugin: str, voice_type: str
     return mapping.get(stem) or mapping.get(stem.lower())
 
 
+_sidecar_lock = threading.RLock()
+
+
+def _locked_sidecar(fn):
+    """Overlapping edits from the Web UI must not drop each other's lines."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with _sidecar_lock:
+            return fn(*args, **kwargs)
+    return run
+
+
 def load_source_map(output_mod_dir: Path) -> dict[str, str]:
     path = Path(output_mod_dir) / SOURCE_MAP_FILENAME
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return read_state(path)
 
 
 def save_source_map(output_mod_dir: Path, mapping: dict[str, str]) -> None:
     path = Path(output_mod_dir) / SOURCE_MAP_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
     da.save_json(path, mapping)
 
 
@@ -664,14 +673,10 @@ def resolve_source_path(source_map: dict[str, str], plugin: str, voice_type: str
 
 def load_text_overrides(output_mod_dir: Path) -> dict[str, str]:
     path = Path(output_mod_dir) / TEXT_OVERRIDES_FILENAME
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return read_state(path)
 
 
+@_locked_sidecar
 def save_text_override(
     output_mod_dir: Path,
     stem: str,
@@ -684,10 +689,10 @@ def save_text_override(
     key = make_voice_key(plugin, voice_type, stem) if (plugin or voice_type) else stem
     overrides[key] = text
     path = Path(output_mod_dir) / TEXT_OVERRIDES_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(overrides, indent=2, ensure_ascii=False), encoding="utf-8")
+    da.save_json(path, overrides)
 
 
+@_locked_sidecar
 def remove_text_override(
     output_mod_dir: Path,
     stem: str,
@@ -703,20 +708,15 @@ def remove_text_override(
             changed = True
     if changed:
         path = Path(output_mod_dir) / TEXT_OVERRIDES_FILENAME
-        path.write_text(json.dumps(overrides, indent=2, ensure_ascii=False), encoding="utf-8")
+        da.save_json(path, overrides)
 
 
 def load_splice_overrides(output_mod_dir: Path) -> dict[str, float]:
     path = Path(output_mod_dir) / SPLICE_OVERRIDES_FILENAME
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return {k: float(v) for k, v in raw.items()}
-    except (OSError, ValueError, TypeError):
-        return {}
+    return {k: float(v) for k, v in read_state(path).items()}
 
 
+@_locked_sidecar
 def save_splice_override(output_mod_dir: Path, plugin: str, voice_type: str, stem: str, split_sec: float) -> None:
     splices = load_splice_overrides(output_mod_dir)
     key = make_voice_key(plugin, voice_type, stem)
@@ -725,21 +725,15 @@ def save_splice_override(output_mod_dir: Path, plugin: str, voice_type: str, ste
     else:
         splices[key] = round(float(split_sec), 3)
     path = Path(output_mod_dir) / SPLICE_OVERRIDES_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(splices, indent=2, ensure_ascii=False), encoding="utf-8")
+    da.save_json(path, splices)
 
 
 def load_splice_tail_overrides(output_mod_dir: Path) -> dict[str, float]:
     path = Path(output_mod_dir) / SPLICE_TAIL_OVERRIDES_FILENAME
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return {k: float(v) for k, v in raw.items()}
-    except (OSError, ValueError, TypeError):
-        return {}
+    return {k: float(v) for k, v in read_state(path).items()}
 
 
+@_locked_sidecar
 def save_splice_tail_override(output_mod_dir: Path, plugin: str, voice_type: str, stem: str, tail_start_sec: float) -> None:
     splices = load_splice_tail_overrides(output_mod_dir)
     key = make_voice_key(plugin, voice_type, stem)
@@ -748,21 +742,15 @@ def save_splice_tail_override(output_mod_dir: Path, plugin: str, voice_type: str
     else:
         splices[key] = round(float(tail_start_sec), 3)
     path = Path(output_mod_dir) / SPLICE_TAIL_OVERRIDES_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(splices, indent=2, ensure_ascii=False), encoding="utf-8")
+    da.save_json(path, splices)
 
 
 def load_style_overrides(output_mod_dir: Path) -> dict[str, str]:
     path = Path(output_mod_dir) / STYLE_OVERRIDES_FILENAME
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return {k: str(v) for k, v in raw.items() if isinstance(v, str)}
-    except (OSError, ValueError, TypeError):
-        return {}
+    return {k: str(v) for k, v in read_state(path).items() if isinstance(v, str)}
 
 
+@_locked_sidecar
 def save_style_override(
     output_mod_dir: Path,
     plugin: str,
@@ -780,25 +768,17 @@ def save_style_override(
     else:
         styles[key] = style.strip()
     path = Path(output_mod_dir) / STYLE_OVERRIDES_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(styles, indent=2, ensure_ascii=False), encoding="utf-8")
+    da.save_json(path, styles)
 
 
 def load_ref_transcripts(output_mod_dir: Path) -> dict[str, str]:
     path = Path(output_mod_dir) / REF_TRANSCRIPTS_FILENAME
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return {k: str(v) for k, v in raw.items() if v}
-    except (OSError, ValueError, TypeError):
-        return {}
+    return {k: str(v) for k, v in read_state(path).items() if v}
 
 
 def save_ref_transcripts(output_mod_dir: Path, transcripts: dict[str, str]) -> None:
     path = Path(output_mod_dir) / REF_TRANSCRIPTS_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(transcripts, indent=2, ensure_ascii=False), encoding="utf-8")
+    da.save_json(path, transcripts)
 
 
 _whisper_cpu_lock = threading.Lock()
@@ -1376,8 +1356,7 @@ def _work_params(item, profile, store, engine_name, perf):
     if params["engine"] not in models:
         models[params["engine"]] = speedlog.model_id(params["engine"])
     designed, _ = _resolve_designed_voice_entry(profile)
-    params["inputs"] = speedlog.inputs(store.path.parent, item.plugin, item.voice_type, item.source_path,
-                                       profile, models[params["engine"]], designed)
+    params["inputs"] = speedlog.inputs(item.source_path, profile, models[params["engine"]], designed)
     if item.trim_tail:
         params["trim_tail"] = True
     if item.emotion:
@@ -1399,6 +1378,14 @@ def _can_recover(item, params, wav):
         return da.audible(wav) and da.read_json(wav.with_suffix(".stage.json")) == _stage_key(item, params, wav)
     except Exception:
         return False
+
+
+class EngineFailure(RuntimeError):
+    """The TTS engine itself broke, so later lines would fail as well."""
+
+
+class WorkerStartFailure(EngineFailure):
+    """One GPU worker could not load its model."""
 
 
 class _ReferenceDecodeProducer:
@@ -1428,10 +1415,14 @@ class _ReferenceDecodeProducer:
             if self._stop.is_set():
                 break
             ref_wav = self._temp_dir / f"ref_{idx}_{item.stem}.wav"
-            ok = convert_audio_to_wav(item.source_path, ref_wav, temp_dir=self._temp_dir)
-            auto_en = ""
-            if ok and item.key in self._asr_needed and not self._stop.is_set():
-                auto_en = _transcribe_english_ref_cpu(ref_wav)
+            ok, auto_en = False, ""
+            try:
+                ok = convert_audio_to_wav(item.source_path, ref_wav, temp_dir=self._temp_dir)
+                if ok and item.key in self._asr_needed and not self._stop.is_set():
+                    auto_en = _transcribe_english_ref_cpu(ref_wav)
+            except Exception:
+                # A dead producer would leave the GPU thread waiting on an empty queue.
+                logger.exception("Reference decode failed for %s", item.source_path)
             self._queue.put((item, ref_wav if ok else None, ok, auto_en))
 
     def next_decoded(self, timeout: float = 120.0) -> tuple[WorkItem, Path | None, bool, str]:
@@ -1458,7 +1449,12 @@ def build_or_get_mo2_voice_bank(
     *,
     custom_stems: list[str] | None = None,
 ) -> Path | None:
-    """Build or reuse a speaker Voice Bank from MO2 conflict-resolved source files."""
+    """Build a speaker Voice Bank once from MO2 conflict-resolved source files, then keep it.
+
+    The bank defines how a character sounds. Rebuilding it whenever the candidate list
+    changes would shift the voice between lines of one character. Only a different
+    hand-picked clip list replaces it.
+    """
     if not source_paths:
         return None
     bank_dir = Path(output_mod_dir) / "_voice_bank" / (plugin or "_root")
@@ -1473,12 +1469,12 @@ def build_or_get_mo2_voice_bank(
         if filtered:
             candidates = filtered
 
-    sig = da.digest(sorted((p.name, speedlog.content(p)) for p in candidates if p.exists()))
+    picked = sorted({s.lower() for s in custom_stems or []})
     if bank_wav.exists() and meta_json.exists():
         try:
-            if json.loads(meta_json.read_text(encoding="utf-8")).get("sig") == sig:
+            if json.loads(meta_json.read_text(encoding="utf-8")).get("picked", []) == picked:
                 return bank_wav
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             pass
 
     min_needed = 1 if custom_stems else 2
@@ -1493,7 +1489,7 @@ def build_or_get_mo2_voice_bank(
     )
     if built and built.exists():
         meta_json.write_text(
-            json.dumps({"sig": sig, "plugin": plugin, "voice_type": voice_type}, indent=2),
+            json.dumps({"picked": picked, "plugin": plugin, "voice_type": voice_type}, indent=2),
             encoding="utf-8",
         )
         return built
@@ -1565,8 +1561,13 @@ def run_generation(
     on_verified: Callable[[str], None] | None = None,
     benchmark_seed: int | None = None,
     on_plan: Callable[[dict, list], None] | None = None,
+    reference_pool: list[WorkItem] | None = None,
 ) -> dict:
-    """4-Stage pipelined synthesis + incremental async LIP/FUZ packing."""
+    """4-Stage pipelined synthesis + incremental async LIP/FUZ packing.
+
+    `reference_pool` is the full line list before finished lines were filtered out. New
+    voice banks are sampled from it, so a resumed run hears the same speaker material.
+    """
     output_mod_dir = Path(output_mod_dir)
     output_mod_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1582,14 +1583,28 @@ def run_generation(
     ref_transcripts_dirty = False
     state_lock = threading.Lock()
 
-    def flush() -> None:
+    line_errors: list[dict] = []
+
+    def flush(final: bool = False) -> None:
         nonlocal ref_transcripts_dirty
         with state_lock:
-            manifest.save()
-            save_source_map(output_mod_dir, source_map)
-            if ref_transcripts_dirty:
-                save_ref_transcripts(output_mod_dir, ref_transcripts)
-                ref_transcripts_dirty = False
+            try:
+                manifest.save()
+                save_source_map(output_mod_dir, source_map)
+                if ref_transcripts_dirty:
+                    save_ref_transcripts(output_mod_dir, ref_transcripts)
+                    ref_transcripts_dirty = False
+            except PermissionError:
+                if final:
+                    raise
+                # Another program has the file open. Progress stays in memory for the next flush.
+                logger.warning("Progress file is busy, retrying at the next save", exc_info=True)
+
+    def fail_line(item: WorkItem, reason) -> None:
+        nonlocal skipped_error
+        with state_lock:
+            skipped_error += 1
+            line_errors.append({"key": item.key, "message": str(reason) or type(reason).__name__})
 
     subtitles = da.read_json(output_mod_dir / "original_subtitles.json")
     subtitles.update({it.key: it.raw_chinese_text for it in work_list if it.raw_chinese_text})
@@ -1600,6 +1615,7 @@ def run_generation(
     failed_pack = []
     recovered = []
     timing = speedlog.Batch(1)
+    skipped_error = 0
 
     def finish_batch(batch, notify=False, recovering=False):
         started = time.monotonic()
@@ -1633,16 +1649,20 @@ def run_generation(
         if _can_recover(item, params, working_wav_path(output_mod_dir, item)):
             ready[item.key] = params
             stranded.append(item)
-    if stranded:
-        finish_batch(stranded, recovering=True)
+    # Runalip has a fixed time limit per call, so a large backlog must go through in pieces.
+    step = lip_pack_batch_size if lip_pack_batch_size > 0 else DEFAULT_LIP_PACK_BATCH_SIZE
+    for start in range(0, len(stranded), step):
+        finish_batch(stranded[start:start + step], recovering=True)
 
     # Pre-filter remaining items & cluster by (plugin, voice_type) for maximum GPU speaker cache hits
     pending_items: list[tuple[WorkItem, VoiceProfile, dict]] = []
     skipped_existing = 0
     speaker_sources: dict[tuple[str, str], list[Path]] = {}
 
-    for item in work_list:
+    for item in reference_pool or work_list:
         speaker_sources.setdefault((item.plugin.lower(), item.voice_type.lower()), []).append(item.source_path)
+
+    for item in work_list:
         prof = tuning.batch_profile(profile_store.resolve(item.plugin, item.voice_type), engine_name, perf)
         if item.key in ready:
             continue
@@ -1700,7 +1720,6 @@ def run_generation(
 
     timing.workers = num_gpu_workers
     generated_count = 0
-    skipped_error = 0
     unpacked_batch: list[WorkItem] = []
     decode_tmp_dir = wav_root / "_ref_decode"
     decode_tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1721,7 +1740,7 @@ def run_generation(
         fut = pack_executor.submit(finish_batch, list(batch), notify_phase)
         pending_pack_futures.append(fut)
 
-    def _process_one_item(
+    def _synthesize(
         get_engine,
         active_engine_name: str,
         item: WorkItem,
@@ -1729,8 +1748,9 @@ def run_generation(
         item_params: dict,
         ref_wav: Path,
         auto_en: str,
-    ) -> None:
-        nonlocal generated_count, skipped_error, ref_transcripts_dirty
+    ) -> tuple[bool, float, float] | None:
+        """Render one finished WAV. Returns `(cache_hit, tts_seconds, post_seconds)`."""
+        nonlocal ref_transcripts_dirty
         if auto_en and not item.english_text:
             with state_lock:
                 ref_transcripts[item.key] = auto_en
@@ -1824,37 +1844,39 @@ def run_generation(
         eff_timbre_ref, emo_ref, effective_cloning_mode, effective_ref_text, effective_control, effective_cn_anchor = cast.direct(
             prof, active_engine_name, item.emotion, eff_timbre_ref, emo_ref, effective_cloning_mode,
             effective_ref_text, effective_control, effective_cn_anchor, neutral=item.style_override == "")
-        item_params["inputs"] = speedlog.inputs(output_mod_dir, item.plugin, item.voice_type,
-                                                  item.source_path, prof, item_params["inputs"]["model"], designed_wav)
+        item_params["inputs"] = speedlog.inputs(item.source_path, prof, item_params["inputs"]["model"], designed_wav)
         tts_start = time.monotonic()
         # A stable per-line seed allows paired benchmark runs in any queue order.
         extra = {}
         if benchmark_seed is not None and active_engine_name == "voxcpm":
             extra["seed"] = int(da.digest([benchmark_seed, item.key])[:8], 16)
-        ok, hit = speedlog.render(
-            get_engine, output_mod_dir, item.key, item_params["inputs"]["model"], perf,
-            prof.reuse_duplicates, fresh=out_wav.with_suffix(".stage.json").exists(),
-            reference_audio=str(eff_timbre_ref),
-            text=tts_text,
-            output_path=str(out_wav),
-            speed=spd,
-            ref_text=effective_ref_text,
-            emotion_audio=str(emo_ref) if emo_ref else None,
-            emotion_alpha=prof.emotion_alpha,
-            control=effective_control or None,
-            cloning_mode=effective_cloning_mode,
-            emo_vector=prof.emo_vector,
-            cfg_value=prof.cfg_value,
-            inference_timesteps=prof.inference_timesteps,
-            denoise=prof.denoise,
-            use_cn_anchor=effective_cn_anchor,
-            **extra,
-        )
+        try:
+            ok, hit = speedlog.render(
+                get_engine, output_mod_dir, item.key, item_params["inputs"]["model"], perf,
+                prof.reuse_duplicates, fresh=out_wav.with_suffix(".stage.json").exists(),
+                reference_audio=str(eff_timbre_ref),
+                text=tts_text,
+                output_path=str(out_wav),
+                speed=spd,
+                ref_text=effective_ref_text,
+                emotion_audio=str(emo_ref) if emo_ref else None,
+                emotion_alpha=prof.emotion_alpha,
+                control=effective_control or None,
+                cloning_mode=effective_cloning_mode,
+                emo_vector=prof.emo_vector,
+                cfg_value=prof.cfg_value,
+                inference_timesteps=prof.inference_timesteps,
+                denoise=prof.denoise,
+                use_cn_anchor=effective_cn_anchor,
+                **extra,
+            )
+        except EngineFailure:
+            raise
+        except Exception as exc:
+            raise EngineFailure(str(exc)) from exc
         if not ok or not out_wav.exists():
             logger.warning("TTS failed for %s", item.key)
-            with state_lock:
-                skipped_error += 1
-            return
+            return None
 
         post_start = time.monotonic()
         already_ult_wet = bool(effective_cloning_mode == "ultimate" and ref_spatial.get("is_wet"))
@@ -1872,10 +1894,27 @@ def run_generation(
         _splice(ref_wav, out_wav, item.splice_prefix_sec, item.splice_tail_from_sec)
 
         da.save_json(out_wav.with_suffix(".stage.json"), _stage_key(item, item_params, out_wav))
+        return hit, post_start - tts_start, time.monotonic() - post_start
+
+    def _process_one_item(get_engine, active_engine_name, item, prof, item_params, ref_wav, auto_en) -> None:
+        """One bad line (splice point, missing reference, effect) is reported. The batch goes on."""
+        nonlocal generated_count, ref_transcripts_dirty
+        try:
+            done = _synthesize(get_engine, active_engine_name, item, prof, item_params, ref_wav, auto_en)
+        except EngineFailure:
+            raise
+        except Exception as exc:
+            logger.exception("Line failed: %s", item.key)
+            fail_line(item, exc)
+            return
+        if done is None:
+            fail_line(item, "TTS 生成失败或近乎静音")
+            return
+        hit, tts_seconds, post_seconds = done
         batch_to_pack: list[WorkItem] | None = None
         need_flush = False
         with state_lock:
-            timing.add(active_engine_name, prof, tts_text, hit, post_start-tts_start, time.monotonic()-post_start)
+            timing.add(active_engine_name, prof, item.spoken_text, hit, tts_seconds, post_seconds)
             ready[item.key] = item_params
             if item.english_text:
                 ref_transcripts[item.key] = item.english_text
@@ -1937,25 +1976,33 @@ def run_generation(
         )
 
         work_remaining = {"n": len(ordered_dynamic)}
+        returned: list[tuple] = []
+        start_errors: list[WorkerStartFailure] = []
 
         def _pull_next():
             with state_lock:
+                if returned:
+                    return returned.pop()
                 if work_remaining["n"] <= 0:
                     return None
                 work_remaining["n"] -= 1
             return producer.next_decoded()
 
         def _spawn_and_run_worker(worker_idx: int) -> None:
-            nonlocal skipped_error
             w_eng = None
 
             def worker_engine():
                 nonlocal w_eng
                 if w_eng is None:
                     w_eng = create_engine(engine_name, perf=perf)
-                    timing.initialize(w_eng, engine_name)
                     with state_lock:
                         extra_workers.append(w_eng)
+                if not w_eng.is_initialized():
+                    # First use, or the worker was stopped after a timeout or crash.
+                    try:
+                        timing.initialize(w_eng, engine_name)
+                    except Exception as exc:
+                        raise WorkerStartFailure(str(exc)) from exc
                 return w_eng
 
             try:
@@ -1968,13 +2015,20 @@ def run_generation(
                     item, ref_wav, decode_ok, auto_en = pulled
                     prof, item_params = item_meta_by_id[id(item)]
                     if not decode_ok or ref_wav is None:
-                        with state_lock:
-                            skipped_error += 1
+                        fail_line(item, "原声解码失败")
                         continue
                     try:
                         _process_one_item(worker_engine, engine_name, item, prof, item_params, ref_wav, auto_en)
+                    except WorkerStartFailure as exc:
+                        # Usually not enough VRAM for one more model. Leave the line to the others.
+                        logger.warning("GPU worker %d could not start: %s", worker_idx + 1, exc)
+                        with state_lock:
+                            returned.append(pulled)
+                            start_errors.append(exc)
+                        ref_wav = None
+                        return
                     finally:
-                        if ref_wav.exists():
+                        if ref_wav is not None:
                             ref_wav.unlink(missing_ok=True)
             finally:
                 try:
@@ -1988,6 +2042,12 @@ def run_generation(
                 futs = [gpu_pool.submit(_spawn_and_run_worker, idx) for idx in range(num_gpu_workers)]
                 for fut in futs:
                     fut.result()
+            if returned and not (should_pause and should_pause()):
+                # The others had finished before the line came back. Their VRAM is free now.
+                if len(start_errors) < num_gpu_workers:
+                    _spawn_and_run_worker(0)
+                if returned and not (should_pause and should_pause()):
+                    raise start_errors[-1]
         finally:
             producer.stop()
             pack_executor.shutdown(wait=True)
@@ -2049,7 +2109,7 @@ def run_generation(
                 _queued_item, ref_wav, decode_ok, auto_en = producer.next_decoded()
                 if not decode_ok or ref_wav is None:
                     logger.warning("Failed to decode reference audio: %s", item.source_path)
-                    skipped_error += 1
+                    fail_line(item, "原声解码失败")
                     continue
                 try:
                     active_engine_name = prof.engine or engine_name
@@ -2088,6 +2148,7 @@ def run_generation(
         fut.result()
     if unpacked_batch:
         finish_batch(unpacked_batch, notify=True)
+    flush(final=True)
 
     if on_phase_change:
         on_phase_change("deploy")
@@ -2105,6 +2166,7 @@ def run_generation(
         "synthesized": generated_count,
         "verified_keys": delivered,
         "pack_failed": failed_pack,
+        "errors": line_errors[:50],
         "skipped_error": skipped_error + len(failed_pack),
         "skipped_existing": skipped_existing,
         "recovered": len(recovered),
@@ -2205,6 +2267,8 @@ def regenerate_single_file(
     style_override: str | None = ...,  # type: ignore[assignment]
 ) -> Path:
     """Regenerate one voice file with updated Chinese text, splice, and/or style override."""
+    for part in (plugin, voice_type, stem):
+        check_path_part(part)
     output_mod_dir = Path(output_mod_dir)
     source_path = Path(source_path)
     if not source_path.exists():
@@ -2384,8 +2448,8 @@ def regenerate_single_file(
     manifest = GenerationManifest(manifest_path=output_mod_dir / "generation_manifest.json")
     logical_text = cleaned_cn if cleaned_cn and not is_pure_action else new_text
     params = _manifest_params(active_engine, None, prof, eff_line_style, eff_splice, eff_tail_splice)
-    params["inputs"] = speedlog.inputs(output_mod_dir, plugin, voice_type, source_path, prof,
-                                       speedlog.model_id(active_engine), designed_wav)
+    params["inputs"] = speedlog.inputs(source_path, prof, speedlog.model_id(active_engine), designed_wav)
+    params["manual"] = True
     if trim_tail:
         params["trim_tail"] = True
     if acting_slot:
@@ -3127,6 +3191,8 @@ def delete_generated_voice(
     user_selections: UserSelections,
 ) -> bool:
     """Delete a generated FUZ file and mark `(plugin, voice_type, stem)` as skipped."""
+    for part in (plugin, voice_type, stem):
+        check_path_part(part)
     output_mod_dir = Path(output_mod_dir)
     fuz = output_mod_dir / "sound" / "voice" / plugin / voice_type / f"{stem}.fuz"
     deleted = False

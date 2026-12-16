@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import time
 import wave
 
 import numpy as np
@@ -32,6 +33,17 @@ def digest(data) -> str:
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def replace_file(source, target):
+    """Windows refuses to replace a file while a player, scanner or reader has it open."""
+    for delay in (.05, .1, .2, .4, .8):
+        try:
+            Path(source).replace(target)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    Path(source).replace(target)
+
+
 def atomic_write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,7 +58,7 @@ def atomic_write(path, data):
             part.unlink(missing_ok=True)
             raise
     try:
-        part.replace(path)
+        replace_file(part, path)
     finally:
         part.unlink(missing_ok=True)
 
@@ -357,9 +369,9 @@ def publish_checked(wav, target, lip, encode):
                 raise ValueError("封装后音频无法解码")
             if not audible(check):
                 raise ValueError("封装后音频接近静音")
-        staged.replace(target)
+        replace_file(staged, target)
         if staged.with_suffix(".lip").exists():
-            staged.with_suffix(".lip").replace(target.with_suffix(".lip"))
+            replace_file(staged.with_suffix(".lip"), target.with_suffix(".lip"))
 
 
 def analyse_line(path, entry, asr, names):

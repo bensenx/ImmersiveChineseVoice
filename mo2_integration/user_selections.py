@@ -7,13 +7,12 @@ legacy bare-stem entries seamlessly.
 """
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
-from utils import make_voice_key, split_voice_key
+from utils import StateFileError, make_voice_key, read_state, split_voice_key
 
 
 class SelectionReason(str, Enum):
@@ -64,19 +63,18 @@ class UserSelections:
     def load_or_create(cls, path: Path) -> "UserSelections":
         path = Path(path)
         obj = cls(path)
-        if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                obj._skipped = {
-                    k: SelectionEntry.from_dict(v)
-                    for k, v in data.get("skipped", {}).items()
-                }
-                obj._force = {
-                    k: SelectionEntry.from_dict(v)
-                    for k, v in data.get("force_generate", {}).items()
-                }
-            except (OSError, ValueError, KeyError):
-                pass
+        data = read_state(path)
+        try:
+            obj._skipped = {
+                k: SelectionEntry.from_dict(v)
+                for k, v in data.get("skipped", {}).items()
+            }
+            obj._force = {
+                k: SelectionEntry.from_dict(v)
+                for k, v in data.get("force_generate", {}).items()
+            }
+        except (AttributeError, ValueError) as exc:
+            raise StateFileError(f"{path} 中的选择记录无效（{exc}）。请修复该文件，或改名备份后重试。") from exc
         return obj
 
     def save(self) -> None:
@@ -86,7 +84,8 @@ class UserSelections:
             "force_generate": {k: v.to_dict() for k, v in self._force.items()},
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }
-        self._path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        from director_audio import save_json
+        save_json(self._path, data)
 
     def mark_skip(self, stem: str, voice_type: str = "", plugin: str = "",
                   reason: SelectionReason = SelectionReason.USER) -> None:

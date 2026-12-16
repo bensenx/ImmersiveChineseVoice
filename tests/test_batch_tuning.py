@@ -162,6 +162,9 @@ def test_parallel_studio_ownership_and_packing(tmp_path, monkeypatch, stub_exter
             self.tid = threading.get_ident()
             ready.wait()
 
+        def is_initialized(self):
+            return hasattr(self, "tid")
+
         def generate(self, **kw):
             assert threading.get_ident() == self.tid
             calls.append(kw["inference_timesteps"])

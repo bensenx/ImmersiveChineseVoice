@@ -78,7 +78,7 @@ Scans your **MO2** instance (both loose files and `.bsa` archives), parses `.esp
 ## 🚀 Quick Start / 快速开始
 
 1. **Extract** the release archive anywhere on disk (avoid paths with non-ASCII symbols if possible, though supported).
-2. Run **`install_dependencies.bat`** — choose network (`1` China ModelScope/HF-Mirror / `2` HuggingFace official), then select one or more engines (e.g. `4` for VoxCPM2, `1,4` for IndexTTS2 + VoxCPM2, or `5` for lightweight CosyVoice3-0.5B).
+2. Run **`install_dependencies.bat`** — choose network (`1` China ModelScope/HF-Mirror / `2` HuggingFace official), then select one or more engines (e.g. `1` for VoxCPM2, `5` for VoxCPM2 + IndexTTS2, or `3` for lightweight CosyVoice3-0.5B).
 3. Run **`run_web_ui.bat`** — automatically opens `http://127.0.0.1:5000` (auto-picks a free port if 5000 is busy).
 4. Set your **MO2 Path** (leave CSV empty to parse Chinese `.esp` / `.ILSTRINGS` directly, or optionally specify a LazyVoiceFinder CSV), review/tune speakers in **Voice Lab**, and click **开始生成 / Start Generation**.
 

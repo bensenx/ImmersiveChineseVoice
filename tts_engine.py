@@ -211,6 +211,8 @@ class _SubprocessJSONEngine(TTSEngine):
                 try:
                     raw = future.result(timeout=self.ready_timeout)
                 except FuturesTimeoutError as exc:
+                    # Leaving this block waits for readline, so the process has to go first.
+                    self._process.kill()
                     raise RuntimeError(
                         f"{self.worker_tag} did not become ready within {self.ready_timeout}s."
                     ) from exc
