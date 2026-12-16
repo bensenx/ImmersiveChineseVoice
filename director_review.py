@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-import threading
 from uuid import uuid4
 
 import director_audio as da
@@ -15,7 +14,6 @@ from utils import PROJECT_ROOT, make_voice_key
 
 log = logging.getLogger(__name__)
 LIBRARY = PROJECT_ROOT / "VoicePackStorage" / "reviews"
-LOCK = threading.Lock()
 STATUS = ("pending", "approved", "rework")
 OVERRIDES = (pipe.TEXT_OVERRIDES_FILENAME, pipe.STYLE_OVERRIDES_FILENAME,
              pipe.SPLICE_OVERRIDES_FILENAME, pipe.SPLICE_TAIL_OVERRIDES_FILENAME, cast.EMOTIONS, da.TRIMS)
@@ -69,13 +67,13 @@ def _versions(directory):
             yield meta, fuz
 
 
-def _index(root):
+def _index(root, keys):
     voice = root/"sound"/"voice"
-    result = {}
-    for f in voice.glob("*/*/*.fuz"):
-        if f.resolve().is_relative_to(voice.resolve()):
-            result[make_voice_key(f.parent.parent.name, f.parent.name, f.stem)] = f
-    return result
+    files = pipe.installed_files(voice, keys)
+    if files is None:
+        files = voice.glob("*/*/*.fuz")
+    return {make_voice_key(f.parent.parent.name, f.parent.name, f.stem): f
+            for f in files if f.resolve().is_relative_to(voice.resolve())}
 
 
 def _switch(root, key, current, directory, take_id):
@@ -228,8 +226,8 @@ def perform(root, payload, engine, progress=None):
     profile_ops = ("bind", "unbind", "cast", "pronounce")
     if action not in ("review", "candidate", "switch", *profile_ops) or not entries:
         raise ValueError("无效的导演操作")
-    index = _index(root)
     selected = {e["key"] for e in entries}
+    index = _index(root, selected)
     rows = {r["key"]: r for r in pipe.inspect_output_qa(root, allowed_keys=selected, limit=0)}
     errors, completed = [], []
     for n, entry in enumerate(entries, 1):

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import model_files
 import web_ui
 
 
@@ -78,24 +79,31 @@ def test_post_updates_existing_value(client, tmp_path):
 def _install_engine(root, name, *, with_model=True):
     """Fake an engine install: venv always, weights optionally."""
     layout = {
-        "indextts2": ("index-tts", "checkpoints/gpt.pth"),
-        "voxcpm": ("voxcpm", "hf_cache/hub/models--openbmb--VoxCPM2/snapshots/rev1/x.bin"),
+        "indextts2": ("index-tts", "checkpoints"),
+        "voxcpm": ("voxcpm", "hf_cache/hub/models--openbmb--VoxCPM2/snapshots/rev1"),
         "cosyvoice3": (
             "cosyvoice",
-            "hf_cache/hub/models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512/snapshots/rev1/x.bin",
+            "hf_cache/hub/models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512/snapshots/rev1",
         ),
         "qwen": ("qwen-tts",
-                 "hf_cache/hub/models--Qwen--Qwen3-TTS-12Hz-1.7B-Base/snapshots/rev1/x.bin"),
-        "fish": ("fish-speech", "checkpoints/s2-pro/model.pth"),
+                 "hf_cache/hub/models--Qwen--Qwen3-TTS-12Hz-1.7B-Base/snapshots/rev1"),
+        "fish": ("fish-speech", "checkpoints/s2-pro"),
     }
     folder, model_rel = layout[name]
     venv = root / folder / ".venv" / "Scripts" / "python.exe"
     venv.parent.mkdir(parents=True, exist_ok=True)
     venv.write_text("")
     if with_model:
-        model = root / folder / model_rel
-        model.parent.mkdir(parents=True, exist_ok=True)
-        model.write_text("")
+        _write_weights(root / folder / model_rel, {
+            "indextts2": model_files.INDEXTTS2, "voxcpm": model_files.VOXCPM,
+            "cosyvoice3": model_files.COSYVOICE3, "qwen": model_files.QWEN,
+        }.get(name, ("model.pth",)))
+
+
+def _write_weights(folder, names):
+    for name in names:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(b"x")
 
 
 def test_nothing_installed_reports_all_unavailable(client):
@@ -122,8 +130,7 @@ def test_weights_in_the_default_home_cache_count(client, tmp_path):
     _install_engine(tmp_path / "project", "voxcpm", with_model=False)
     snapshot = (tmp_path / "home" / ".cache" / "huggingface" / "hub"
                 / "models--openbmb--VoxCPM2" / "snapshots" / "rev1")
-    snapshot.mkdir(parents=True)
-    (snapshot / "x.bin").write_text("")
+    _write_weights(snapshot, model_files.VOXCPM)
 
     assert client.get("/api/engines").get_json()["voxcpm"] is True
 
@@ -190,8 +197,7 @@ def test_engine_detail_separates_venv_from_weights(client, tmp_path, monkeypatch
 
     monkeypatch.setattr(web_ui, "PROJECT_ROOT", tmp_path)
     ckpt = tmp_path / "cosyvoice" / "checkpoints" / "Fun-CosyVoice3-0.5B"
-    ckpt.mkdir(parents=True)
-    (ckpt / "cosyvoice3.yaml").write_text("x", encoding="utf-8")
+    _write_weights(ckpt, model_files.COSYVOICE3)
 
     detail = client.get("/api/engines?detail=1").get_json()
     assert detail["cosyvoice3"] == {"venv": False, "weights": True}

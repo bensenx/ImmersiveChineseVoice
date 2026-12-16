@@ -378,6 +378,10 @@ def _get_strings_root_index(search_roots: list[Path]) -> "_StringsRootIndex":
     return idx
 
 
+def clear_strings_cache() -> None:
+    _STRINGS_ROOT_INDEX_CACHE.clear()
+
+
 class _StringsRootIndex:
     """Pre-indexed BSA and loose `Strings/*.ilstrings` lookup across all MO2 search roots.
 
@@ -525,7 +529,8 @@ def _find_strings_for_plugin(
                         ingest_table(load_string_table(f), overwrite=True)
             except OSError:
                 pass
-        for f in root_index.ilstrings_by_stem.get(stem_low, ()):
+        # Roots are indexed from high to low priority, and the last table read wins.
+        for f in reversed(root_index.ilstrings_by_stem.get(stem_low, ())):
             if f not in seen_files:
                 seen_files.add(f)
                 ingest_table(load_string_table(f), overwrite=True)
@@ -552,7 +557,7 @@ def _find_strings_for_plugin(
                     ingest_table(tbl, overwrite=False)
 
     candidate_dirs = [plugin_path.parent / "Strings", plugin_path.parent / "strings"]
-    for root in search_roots:
+    for root in reversed(search_roots):
         candidate_dirs.append(Path(root) / "Strings")
         candidate_dirs.append(Path(root) / "strings")
 

@@ -310,4 +310,7 @@ def test_download_cache_layouts(tmp_path, sub):
     (rev / "model.safetensors").touch()
     assert not models._is_present("voxcpm", tmp_path)
     (rev / "model.safetensors").write_bytes(b"stub")
+    assert not models._is_present("voxcpm", tmp_path)  # the other files never arrived
+    for name in models.model_files.VOXCPM:
+        (rev / name).write_bytes(b"stub")
     assert models._is_present("voxcpm", tmp_path)

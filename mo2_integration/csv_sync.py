@@ -6,11 +6,12 @@ import csv
 import io
 from pathlib import Path
 
-from mo2_integration.user_selections import UserSelections
+from mo2_integration.user_selections import SelectionReason, UserSelections
 from utils import split_voice_key
 
 SPECIAL_HEADERS = ["File Name", "Voice Type", "Plugin", "State", "Dialogue 1 - English"]
 WHITELIST_HEADERS = ["File Name", "Voice Type", "Plugin"]
+_SYNC_STATES = {reason.value for reason in SelectionReason}
 
 
 def _row_tuple_key(row: dict) -> str:
@@ -56,6 +57,13 @@ def sync_selections_to_csv(
     existing_fields, existing = _read_existing(special_csv)
     fields = existing_fields or list(SPECIAL_HEADERS)
     fields += [h for h in SPECIAL_HEADERS[:4] if h not in fields]
+    for key in selections.dropped_skips:
+        row = existing.get(key)
+        if row and (row.get("State") or "").strip() in _SYNC_STATES:
+            if any((v or "").strip() for k, v in row.items() if k not in SPECIAL_HEADERS[:4]):
+                row["State"] = ""  # a filter row with text of its own, so only take back our mark
+            else:
+                del existing[key]
 
     for key, entry in list(selections._skipped.items()):
         p, vt, bare_stem = split_voice_key(key)
@@ -74,6 +82,8 @@ def sync_selections_to_csv(
     existing_fields, existing = _read_existing(whitelist_csv)
     fields = existing_fields or list(WHITELIST_HEADERS)
     fields += [h for h in WHITELIST_HEADERS if h not in fields]
+    for key in selections.dropped_forces:
+        existing.pop(key, None)
 
     for key, entry in list(selections._force.items()):
         p, vt, bare_stem = split_voice_key(key)

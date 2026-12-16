@@ -25,6 +25,8 @@ except ImportError:
     )
     from huggingface_hub import snapshot_download, hf_hub_download  # noqa: E402
 
+import model_files
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 QA_REPO = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 QA_FILES = ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")
@@ -44,6 +46,13 @@ def _default_cache(engine: str) -> Path:
 
 def _hub_cache_ready(cache_dir: Path, org: str, name: str) -> bool:
     # The installer downloads directly into cache_dir; portable packs may include hub/.
+    needed = model_files.HUB.get(f"models--{org}--{name}")
+    if needed:
+        return any(
+            not model_files.missing(snapshot, needed)
+            for hub in (cache_dir, cache_dir / "hub")
+            for snapshot in hub.glob(f"models--{org}--{name}/snapshots/*")
+        )
     return any(
         f.is_file() and f.stat().st_size > 0 and f.suffix.lower() in (".safetensors", ".bin")
         for hub in (cache_dir, cache_dir / "hub")
@@ -67,20 +76,20 @@ def _is_present(engine: str, cache_dir: Path) -> bool:
     if engine == "voxcpm":
         return (
             _hub_cache_ready(cache_dir, "openbmb", "VoxCPM2")
-            or (cache_dir / "config.json").exists()
+            or not model_files.missing(cache_dir, model_files.VOXCPM)
         )
     if engine == "qwen":
         return _hub_cache_ready(cache_dir, "Qwen", "Qwen3-TTS-12Hz-1.7B-Base")
     if engine == "qwen_design":
         return _hub_cache_ready(cache_dir, "Qwen", "Qwen3-TTS-12Hz-1.7B-VoiceDesign")
     if engine == "cosyvoice3":
-        return (cache_dir / "cosyvoice3.yaml").exists() or (cache_dir / "llm.pt").exists()
+        return not model_files.missing(cache_dir, model_files.COSYVOICE3)
     if engine == "fish":
         return (cache_dir / "codec.pth").exists()
     if engine == "indextts2":
         hf_sub = cache_dir / "hf_cache" if cache_dir.name != "hf_cache" else cache_dir
         ckpt_root = cache_dir if cache_dir.name != "hf_cache" else cache_dir.parent
-        return (ckpt_root / "gpt.pth").exists() and _hub_cache_ready(hf_sub, "facebook", "w2v-bert-2.0")
+        return not model_files.missing(ckpt_root, model_files.INDEXTTS2) and _hub_cache_ready(hf_sub, "facebook", "w2v-bert-2.0")
     return False
 
 
@@ -146,7 +155,7 @@ def _download_indextts2(cache_dir: Path, source: str = "auto") -> None:
     hf_cache.mkdir(parents=True, exist_ok=True)
 
     # 1) Main IndexTTS-2 checkpoints (config.yaml, gpt.pth, s2mel.pth, bpe.model, etc.)
-    if not (ckpt_dir / "gpt.pth").exists():
+    if model_files.missing(ckpt_dir, model_files.INDEXTTS2):
         if not (_prefer_modelscope(source) and _try_modelscope_download("IndexTeam/IndexTTS-2", ckpt_dir)):
             snapshot_download(repo_id="IndexTeam/IndexTTS-2", local_dir=str(ckpt_dir))
 

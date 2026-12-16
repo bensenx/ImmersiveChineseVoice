@@ -21,6 +21,8 @@ import wave
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+import model_files
+
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -38,9 +40,8 @@ def resolve_hf_snapshot(engine_cache: Path, repo_dir_name: str) -> tuple[Path | 
     """Locate a complete HuggingFace snapshot across engine-local and global caches.
 
     Checks ``engine_cache``, ``$HF_HOME``, and ``~/.cache/huggingface`` in order,
-    requiring at least one ``.safetensors`` or ``.bin`` weight file inside the
-    snapshot directory so interrupted partial downloads (e.g. only ``audiovae.pth``
-    without ``model.safetensors``) never shadow a complete cache elsewhere.
+    requiring every file the model needs (`model_files.HUB`) so an interrupted download
+    neither counts as installed nor shadows a complete cache elsewhere.
 
     Returns ``(snapshot_dir_or_None, winning_hf_home)``.
     """
@@ -64,14 +65,15 @@ def resolve_hf_snapshot(engine_cache: Path, repo_dir_name: str) -> tuple[Path | 
             except OSError:
                 continue
             for rev in revs:
+                needed = model_files.HUB.get(repo_dir_name)
                 try:
-                    has_weights = any(
+                    complete = not model_files.missing(rev, needed) if needed else any(
                         f.is_file() and f.suffix.lower() in (".safetensors", ".bin")
                         for f in rev.iterdir()
                     )
                 except OSError:
-                    has_weights = False
-                if has_weights:
+                    complete = False
+                if complete:
                     return rev, cache_root
 
     return None, Path(engine_cache)

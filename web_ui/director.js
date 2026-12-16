@@ -194,7 +194,15 @@ const Director = (() => {
       if (["cast","bind","unbind","pronounce"].includes(action)) await loadVoiceProfiles();
       info.textContent=result.errors?.length?result.errors.map(e=>e.key+" · "+e.message).join(" / "):
         tr("处理完成，共 ","Finished · ")+(result.analysed??result.completed.length);
-      if (state.config.mo2_path===root && document.getElementById("step-preview").classList.contains("active"))
+      if (action==="review") {
+        // Only the verdict changed, so there is no need to read every voice file again.
+        const done=new Set(result.completed);
+        for (const e of entries) if (done.has(e.key)) {
+          const row=rows.find(r=>r.key===e.key);
+          if (row) Object.assign(row,{review:e.review,draft:e.draft});
+        }
+        if (origin===root) load(rows);
+      } else if (state.config.mo2_path===root && document.getElementById("step-preview").classList.contains("active"))
         socket.emit("load_output_voices",{mo2_path:root,csv_path:state.config.csv_path});
     }catch(e){info.textContent=String(e.message)}
     finally{clearInterval(poll);busy=false;$("body").inert=false}

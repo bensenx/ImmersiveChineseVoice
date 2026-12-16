@@ -84,5 +84,4 @@ class SessionState:
             self.completed_files.append(stem)
 
     def delete(self) -> None:
-        if self.path.exists():
-            self.path.unlink()
+        self.path.unlink(missing_ok=True)

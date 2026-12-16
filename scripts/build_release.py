@@ -25,6 +25,8 @@ CORE_FILES = (
     "web_ui.py",
     "mo2_pipeline.py",
     "icv_ctl.py",
+    "job_lock.py",
+    "model_files.py",
     "tts_engine.py",
     "voice_bank.py",
     "voice_design.py",
@@ -88,6 +90,8 @@ ENGINE_ADAPTER_FILES = (
 )
 
 REQUIRED_POST_STAGE = (
+    "job_lock.py",
+    "model_files.py",
     "director_audio.py",
     "director_review.py",
     "director_perf.py",

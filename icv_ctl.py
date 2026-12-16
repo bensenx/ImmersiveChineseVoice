@@ -29,6 +29,7 @@ from filter_logic import (
     load_blocklist,
     should_skip_voice,
 )
+from job_lock import Job, JobBusy
 from mo2_integration.csv_sync import sync_selections_to_csv
 from mo2_integration.user_selections import SelectionReason, UserSelections
 from mo2_pipeline import (
@@ -888,10 +889,24 @@ _HANDLERS = {
 }
 
 
+#: Commands that use the GPU or rewrite generated files. They wait their turn with the web page.
+_JOBS = {"generate": "批量配音", "regen": "单句重制", "audition": "试音",
+         "design-voice": "声线设计", "repair-lips": "口型修复"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return _HANDLERS[args.subcmd](args)
+    name = _JOBS.get(args.subcmd)
+    if args.subcmd == "qa" and (args.asr or args.voiceprint):
+        name = "语音质检"
+    if not name:
+        return _HANDLERS[args.subcmd](args)
+    try:
+        with Job(name):
+            return _HANDLERS[args.subcmd](args)
+    except JobBusy as exc:
+        return _emit({"ok": False, "busy": True, "message": str(exc)}, exit_code=1)
 
 
 if __name__ == "__main__":

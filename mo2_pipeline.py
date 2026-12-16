@@ -50,7 +50,11 @@ from filter_logic import extract_stage_directions, should_skip_voice
 from mo2_integration.bsa_extractor import BSAExtractor, fast_list_bsa_voice_files, locate_bsa_tool
 from mo2_integration.conflict_resolver import VANILLA_PRIORITY, VoiceSource, build_winning_files
 from mo2_integration.csv_coverage import CSVCoverageIndex, build_coverage_index, _has_cjk
-from mo2_integration.esp_parser import build_esp_coverage_for_voice_files, canonical_plugin_filename
+from mo2_integration.esp_parser import (
+    build_esp_coverage_for_voice_files,
+    canonical_plugin_filename,
+    clear_strings_cache,
+)
 from mo2_integration.mo2_config import MO2Config
 from mo2_integration.mod_scanner import ModContent, scan_all_mods, scan_mod_folder
 from mo2_integration.user_selections import SelectionReason, UserSelections
@@ -66,6 +70,7 @@ from utils import (
     make_voice_key,
     read_state,
     run_runalip,
+    split_voice_key,
 )
 from voice_bank import build_bank_from_files
 from voice_profiles import (
@@ -202,6 +207,34 @@ def get_scan_all_mods_cached(config: MO2Config) -> list[ModContent]:
     return scans
 
 
+def refresh_scans() -> None:
+    """Forget what is installed, so files changed inside an enabled mod are seen."""
+    _scan_cache.clear()
+    _esp_coverage_cache.clear()
+    clear_strings_cache()
+
+
+def _plugins_low_to_high(config: MO2Config, scans: list[ModContent]) -> list[Path]:
+    """Every installed plugin, sorted so the one the game applies last comes last.
+
+    MO2's mod order only decides which copy of a same-named plugin is used. Between
+    different plugins the load order decides. Overridden copies and inactive plugins go
+    first: they supply text only for lines no active plugin covers.
+    """
+    paths: list[Path] = []
+    data_dir = config.game_path / "Data"
+    if data_dir.is_dir():
+        for ext in ("*.esm", "*.esl", "*.esp"):
+            paths.extend(sorted(data_dir.glob(ext)))
+    for scan in reversed(scans):
+        paths.extend(scan.plugin_files)
+    paths.extend(scan_mod_folder(config.mo2_root / "overwrite").plugin_files)
+
+    rank = {name: n for n, name in enumerate(config.load_plugin_order())}
+    used = {p.name.lower(): p for p in paths}
+    return sorted(paths, key=lambda p: rank.get(p.name.lower(), -1) if used[p.name.lower()] is p else -1)
+
+
 def _collect_english_only_plugin_paths(
     mods_dir: Path | None,
     enabled_mod_paths: set[Path],
@@ -305,7 +338,7 @@ def resolve_coverage_index(
 ) -> tuple[CSVCoverageIndex, set[str]]:
     """Build coverage from LazyVoiceFinder CSV, direct ESP/BSA/DSD/backup parsing, or both!
 
-    Caches ESP coverage per `(mo2_root, modlist_stat, needed_owners, include_english_fallback)`
+    Caches ESP coverage per `(mo2_root, profile_stat, needed_owners, include_english_fallback)`
     so transitioning Step 1 -> Step 2 -> Step 3 -> Step 4 never re-parses 1,000+ plugins.
     """
     combat_keys: set[str] = set()
@@ -319,7 +352,6 @@ def resolve_coverage_index(
         else:
             raise FileNotFoundError(f"CSV not found: {csv_file_obj}")
 
-    # Collect plugins low-priority -> high-priority (vanilla Data first, then bottom-to-top of modlist)
     if voice_rel_paths is not None and (csv_index is None or len(voice_rel_paths) > 0):
         needed_owners = frozenset(
             Path(rel).parts[2].lower()
@@ -331,12 +363,14 @@ def resolve_coverage_index(
             for rel in voice_rel_paths
             if len(Path(rel).parts) >= 5 and Path(rel).parts[0].lower() == "sound"
         )
-        modlist_file = config.profile_dir / "modlist.txt"
-        try:
-            ml_st = modlist_file.stat()
-            ml_sig = (ml_st.st_mtime_ns, ml_st.st_size)
-        except OSError:
-            ml_sig = (0, 0)
+        ml_sig = []
+        for name in ("modlist.txt", "loadorder.txt", "plugins.txt"):
+            try:
+                st = (config.profile_dir / name).stat()
+                ml_sig.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                ml_sig.append((0, 0))
+        ml_sig = (str(config.profile_dir), *ml_sig)
 
         esp_cache_key = (
             str(config.mo2_root.resolve()),
@@ -365,16 +399,11 @@ def resolve_coverage_index(
         if cached_esp is not None:
             esp_index, combat_keys = cached_esp
         else:
-            plugin_paths: list[Path] = []
+            plugin_paths = _plugins_low_to_high(config, scans)
             data_dir = config.game_path / "Data"
-            if data_dir.is_dir():
-                for ext in ("*.esm", "*.esl", "*.esp"):
-                    plugin_paths.extend(sorted(data_dir.glob(ext)))
-            strings_roots = [s.path for s in scans]
+            strings_roots = [config.mo2_root / "overwrite", *(s.path for s in scans)]
             if data_dir.is_dir():
                 strings_roots.append(data_dir)
-            for scan in reversed(scans):
-                plugin_paths.extend(scan.plugin_files)
 
             enabled_paths = {s.path for s in scans}
             en_only_paths = (
@@ -2768,6 +2797,21 @@ def audition_voice_profile(
     }
 
 
+def installed_files(voice_root: Path, keys) -> list[Path] | None:
+    """Locate a few voice files without listing the whole mod. None means list it instead."""
+    if len(keys) > 200:
+        return None
+    root = Path(voice_root).resolve()
+    found = []
+    for key in keys:
+        plugin, vt, stem = split_voice_key(key)
+        path = (root / plugin / vt / f"{stem}.fuz").resolve()  # also restores the real letter case
+        if not (plugin and vt and path.is_file() and path.is_relative_to(root)):
+            return None
+        found.append(Path(voice_root) / path.relative_to(root))
+    return found
+
+
 def inspect_output_qa(
     output_mod_dir: Path,
     coverage: CSVCoverageIndex | None = None,
@@ -2802,7 +2846,8 @@ def inspect_output_qa(
 
     fuz_entries: list[tuple[Path, Path, str, str, str, str]] = []
     needs_coverage = False
-    for fuz_path in voice_root.rglob("*.fuz"):
+    chosen = installed_files(voice_root, norm_keys) if norm_keys else None
+    for fuz_path in voice_root.rglob("*.fuz") if chosen is None else chosen:
         rel = fuz_path.relative_to(voice_root)
         if len(rel.parts) < 3:
             continue

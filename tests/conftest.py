@@ -44,6 +44,14 @@ def mock_log(tmp_path, monkeypatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _own_job_lock(tmp_path, monkeypatch):
+    """Let the suite run while the workshop is open."""
+    import job_lock
+
+    monkeypatch.setattr(job_lock, "PATH", tmp_path / "job.lock")
+
+
+@pytest.fixture(autouse=True)
 def _drop_cached_engines():
     """Forget engines held between calls.
 

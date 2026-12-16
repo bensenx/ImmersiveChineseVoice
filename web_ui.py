@@ -7,6 +7,7 @@ browser UI) and shares the exact same `mo2_pipeline` / `voice_profiles` /
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import csv as _csv
 from datetime import datetime, timezone
 import ipaddress
@@ -26,6 +27,7 @@ from flask_socketio import SocketIO
 
 import director_audio as da
 import director_review as review
+from job_lock import Job, JobBusy
 from audio_fx import detect_leading_burst_split
 from filter_logic import BLOCKED_TEXTS, diagnose_tts_script_line, load_blocklist, should_skip_voice
 from mo2_integration.bsa_extractor import fast_list_bsa_voice_files
@@ -34,6 +36,7 @@ from mo2_integration.mo2_config import MO2Config, MO2ConfigError
 from mo2_integration.progress_tracker import ProgressTracker, format_seconds
 import director_perf as speedlog
 import batch_tuning as tuning
+import model_files
 from mo2_integration.session_state import SessionState, SessionStatus
 from mo2_integration.user_selections import SelectionReason, UserSelections
 from mo2_pipeline import (
@@ -52,6 +55,7 @@ from mo2_pipeline import (
     load_style_overrides,
     load_text_overrides,
     pack_output_archive,
+    refresh_scans,
     regenerate_single_file,
     resolve_coverage_index,
     resolve_output_voices_coverage,
@@ -200,8 +204,7 @@ def _engine_status() -> dict:
 
     cosy_ckpt = base / "cosyvoice" / "checkpoints" / "Fun-CosyVoice3-0.5B"
     cosy_weights = (
-        (cosy_ckpt / "cosyvoice3.yaml").exists()
-        or (cosy_ckpt / "llm.pt").exists()
+        not model_files.missing(cosy_ckpt, model_files.COSYVOICE3)
         or _hf_model_present(
             base / "cosyvoice" / "hf_cache",
             "models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512",
@@ -212,10 +215,11 @@ def _engine_status() -> dict:
         return {"venv": venv(folder), "weights": bool(weights)}
 
     return {
-        "indextts2": status("index-tts", (base / "index-tts" / "checkpoints" / "gpt.pth").exists()),
+        "indextts2": status("index-tts", not model_files.missing(
+            base / "index-tts" / "checkpoints", model_files.INDEXTTS2)),
         "voxcpm": status("voxcpm", (
             _hf_model_present(base / "voxcpm" / "hf_cache", "models--openbmb--VoxCPM2")
-            or (base / "voxcpm" / "hf_cache" / "config.json").exists()
+            or not model_files.missing(base / "voxcpm" / "hf_cache", model_files.VOXCPM)
         )),
         "cosyvoice3": status("cosyvoice", cosy_weights),
         "qwen": status("qwen-tts", _hf_model_present(
@@ -587,6 +591,10 @@ def api_audition():
     engine_name = _resolve_engine()
 
     try:
+        job = Job("试音")
+    except JobBusy as exc:
+        return jsonify(ok=False, message=str(exc)), 409
+    try:
         result = _run_in_native_thread(
             audition_voice_profile,
             source_path=src_p,
@@ -605,6 +613,8 @@ def api_audition():
     except Exception as exc:
         logger.exception("Audition failed")
         return jsonify({"ok": False, "message": str(exc)}), 500
+    finally:
+        job.release()
 
 
 @app.route("/api/audition_history", methods=["GET"])
@@ -655,8 +665,17 @@ def director_action():
     output = Path(path) / "mods" / OUTPUT_MOD_NAME
     if not (output/"sound"/"voice").is_dir():
         return jsonify(ok=False, message="尚未生成语音"), 400
-    if (_active_session.get("thread") and _active_session["thread"].is_alive()) or not review.LOCK.acquire(False):
-        return jsonify(ok=False, message="已有生成或复核任务正在运行"), 409
+    if body.get("action") == "review":
+        # Only writes the verdict, so lines can be approved while a batch runs.
+        try:
+            return jsonify(ok=True, **_run_in_native_thread(review.perform, output, body, DEFAULT_ENGINE))
+        except Exception as exc:
+            logger.exception("Review failed")
+            return jsonify(ok=False, message=str(exc)), 400
+    try:
+        job = Job("导演复核")
+    except JobBusy as exc:
+        return jsonify(ok=False, message=str(exc)), 409
     _director_progress.update(done=0, total=0)
 
     def progress(done, total):
@@ -670,7 +689,7 @@ def director_action():
         logger.exception("Director failed")
         return jsonify(ok=False, message=str(exc)), 400
     finally:
-        review.LOCK.release()
+        job.release()
 
 
 @app.route("/api/qa", methods=["GET"])
@@ -681,16 +700,21 @@ def api_qa():
     if not mo2_path:
         abort(400, "missing mo2_path")
     output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
-    items = _run_in_native_thread(
-        inspect_output_qa,
-        output_dir,
-        mo2_path=mo2_path,
-        csv_path=csv_path or None,
-        decode_audio_stats=decode_stats,
-        transcribe=request.args.get("asr") == "1",
-        check_speakers=request.args.get("voiceprint") == "1",
-        limit=0,
-    )
+    asr, voiceprint = (request.args.get(k) == "1" for k in ("asr", "voiceprint"))
+    try:
+        with Job("语音质检") if asr or voiceprint else nullcontext():
+            items = _run_in_native_thread(
+                inspect_output_qa,
+                output_dir,
+                mo2_path=mo2_path,
+                csv_path=csv_path or None,
+                decode_audio_stats=decode_stats,
+                transcribe=asr,
+                check_speakers=voiceprint,
+                limit=0,
+            )
+    except JobBusy as exc:
+        return jsonify(ok=False, message=str(exc)), 409
     offset = max(0, request.args.get("offset", 0, type=int))
     size = min(1000, max(1, request.args.get("limit", 300, type=int)))
     return jsonify({"ok": True, "total": len(items), "items": items[offset:offset+size]})
@@ -760,8 +784,10 @@ def api_studio_synthesize():
             ref_p = cand_p
 
     out_dir = Path(output_dir_raw)
-    if (_active_session.get("thread") and _active_session["thread"].is_alive()) or not review.LOCK.acquire(False):
-        return jsonify(ok=False, message="已有批量配音或复核任务正在运行"), 409
+    try:
+        lock = Job("新台词工坊")
+    except JobBusy as exc:
+        return jsonify(ok=False, message=str(exc)), 409
     try:
         job = StudioJob(
             extras={"perf": _load_config().get("perf") or {}},
@@ -793,7 +819,7 @@ def api_studio_synthesize():
         logger.exception("Voice Studio synthesis failed")
         return jsonify({"ok": False, "message": str(exc)}), 500
     finally:
-        review.LOCK.release()
+        lock.release()
 
 
 @app.route("/api/voice_design/presets", methods=["GET"])
@@ -869,6 +895,10 @@ def api_voice_design_cast():
     seed = int(body.get("base_seed") or 42)
 
     try:
+        job = Job("声线设计")
+    except JobBusy as exc:
+        return jsonify(ok=False, message=str(exc)), 409
+    try:
         res = _run_in_native_thread(
             cast_voice_candidates,
             design_prompt=prompt,
@@ -884,6 +914,8 @@ def api_voice_design_cast():
     except Exception as exc:
         logger.exception("Voice design casting failed")
         return jsonify({"ok": False, "message": str(exc)}), 500
+    finally:
+        job.release()
 
 
 @app.route("/api/detect_splice", methods=["POST"])
@@ -940,6 +972,10 @@ def api_qa_repair_lips():
     csv_raw = (body.get("csv_path") or "").strip() or None
     out_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
     try:
+        job = Job("口型修复")
+    except JobBusy as exc:
+        return jsonify(ok=False, message=str(exc)), 409
+    try:
         res = _run_in_native_thread(
             repair_missing_fuz_lips,
             out_dir,
@@ -950,6 +986,8 @@ def api_qa_repair_lips():
     except Exception as exc:
         logger.exception("repair_missing_fuz_lips failed")
         return jsonify({"ok": False, "message": str(exc)}), 500
+    finally:
+        job.release()
 
 
 # ---------------------------------------------------------------------------
@@ -959,6 +997,9 @@ def api_qa_repair_lips():
 _active_session: dict = {
     "state": None,
     "pause_requested": False,
+    "cancelled": False,
+    "running": False,
+    "plan": None,
     "thread": None,
 }
 
@@ -1003,6 +1044,8 @@ def _build_scan_payload(mo2_path: Path, csv_path_raw: str | Path | None) -> dict
     from LazyVoiceFinder CSV and/or direct ESP/ILSTRINGS parsing!
     """
     config = MO2Config.load(mo2_path)
+    # Scanning means looking again. Later steps reuse this result.
+    refresh_scans()
     scans = get_scan_all_mods_cached(config)
 
     # Pre-probe BSA-only mods via pure-Python binary BSA header table (<100ms for 180+ BSAs)
@@ -1224,22 +1267,50 @@ def on_build_voice_list(data):
 
 @socketio.on("start_process")
 def on_start_process(data):
+    """Kick off generation in a background thread."""
     try:
-        _start_process(data)
+        job = Job("批量配音")
+    except JobBusy as exc:
+        socketio.emit("error", {"message": str(exc), "recoverable": True})
+        return
+    # Reset here, not after the list is built, so a pause pressed meanwhile still counts.
+    _active_session.update(state=None, pause_requested=False, cancelled=False, running=True, plan=None)
+
+    def finish(event):
+        # Release first. The page may start the next job as soon as it hears the result.
+        _active_session["running"] = False
+        job.release()
+        if event:
+            socketio.emit(*event)
+
+    try:
+        worker = _prepare_process(data)
+        if worker and _active_session["cancelled"]:
+            _active_session["state"].delete()
+            worker = None
+            event = ("cancelled", {})
+        else:
+            event = None
     except Exception as exc:
         logger.exception("Could not start generation")
-        socketio.emit("error", {"message": str(exc), "recoverable": False})
-
-
-def _start_process(data):
-    if review.LOCK.locked():
-        socketio.emit("error", {"message": "已有批量配音或复核任务正在运行，请稍后重试", "recoverable": True})
-        return
-    """Kick off generation in a background thread."""
-    if _active_session.get("thread") and _active_session["thread"].is_alive():
-        socketio.emit("error", {"message": "Another session is already running.", "recoverable": True})
+        worker, event = None, ("error", {"message": str(exc), "recoverable": False})
+    if worker is None:
+        finish(event)
         return
 
+    def run():
+        event = None
+        try:
+            event = worker()
+        finally:
+            finish(event)
+
+    _active_session["thread"] = threading.Thread(target=run, daemon=True)
+    _active_session["thread"].start()
+
+
+def _prepare_process(data):
+    """Build the job. Returns the function that runs it, or None after reporting a problem."""
     try:
         mo2_path = Path(data["mo2_path"])
         csv_raw = (data.get("csv_path") or "").strip() or None
@@ -1255,6 +1326,7 @@ def _start_process(data):
 
     saved: SessionState | None = None
     if data.get("resume"):
+        refresh_scans()
         saved = SessionState.load(mo2_path / "mods" / OUTPUT_MOD_NAME / "_session_state.json")
         if saved:
             selected_mods = saved.selected_mods
@@ -1270,7 +1342,8 @@ def _start_process(data):
     state_path = output_dir / "_session_state.json"
 
     user_sel = UserSelections.load_or_create(selections_path)
-    for raw_key, verdict in per_file_selections.items():
+    # Clear first: an old entry that covered several speakers is then replaced line by line.
+    for raw_key, verdict in sorted(per_file_selections.items(), key=lambda kv: kv[1] in ("skip", "force")):
         p, vt, bare_stem = split_voice_key(raw_key) if "/" in raw_key else ("", "", raw_key)
         if verdict == "skip":
             user_sel.mark_skip(bare_stem, voice_type=vt, plugin=p, reason=SelectionReason.USER)
@@ -1336,7 +1409,6 @@ def _start_process(data):
     last_saved = time.monotonic()
 
     _active_session["state"] = session
-    _active_session["pause_requested"] = False
 
     tracker = ProgressTracker(total=len(todo))
 
@@ -1345,7 +1417,7 @@ def _start_process(data):
         workers = plan["workers"]
         prediction = speedlog.estimate(engine_name, workers, jobs) if jobs else None
         tracker = ProgressTracker(total=len(jobs), prior_seconds=prediction)
-        socketio.emit("work_planned", {
+        _active_session["plan"] = {
             "eta_display": format_seconds(prediction) if prediction else None,
             "gpu_workers": workers,
             "batch_plan": plan,
@@ -1354,7 +1426,8 @@ def _start_process(data):
             "verified": len(session.completed_files),
             "skipped_existing": skipped_existing,
             "engine": plan["engine"] if jobs else engine_name,
-        })
+        }
+        socketio.emit("work_planned", _active_session["plan"])
 
     def progress_cb(file_name: str, voice_type: str, plugin: str):
         tracker.advance(file_name, voice_type, plugin)
@@ -1399,20 +1472,22 @@ def _start_process(data):
                 perf=perf,
                 reference_pool=work,
             )
+            if _active_session["cancelled"]:
+                session.delete()
+                return "cancelled", {}
             if summary["paused"] or summary["skipped_error"]:
                 if summary["skipped_error"]:
                     first = next(iter(summary.get("errors") or []), None)
                     detail = f"。首条：{first['key']}（{first['message']}）" if first else ""
                     socketio.emit("error", {"message": f"{summary['skipped_error']} 条失败，保留原文件和可恢复进度{detail}", "recoverable": True})
                 session.pause()
-                socketio.emit("paused", {
+                return "paused", {
                     "completed": len(session.completed_files),
                     "total": len(session.work_list),
-                })
+                }
             else:
-                session.status = SessionStatus.COMPLETED
-                session.save()
-                socketio.emit("complete", {
+                session.delete()
+                return "complete", {
                     "generated": summary["generated"],
                     "verified_keys": summary["verified_keys"],
                     "performance": summary.get("performance"),
@@ -1420,15 +1495,14 @@ def _start_process(data):
                     "skipped_existing": skipped_existing,
                     "recovered": summary.get("recovered", 0),
                     "output_dir": str(output_dir),
-                })
-                session.delete()
+                }
         except Exception as exc:
             logger.exception("Generation worker crashed")
-            socketio.emit("error", {"message": str(exc), "recoverable": False})
+            if _active_session["cancelled"]:
+                session.delete()
+            return "error", {"message": str(exc), "recoverable": False}
 
-    thread = threading.Thread(target=worker, daemon=True)
-    _active_session["thread"] = thread
-    thread.start()
+    return worker
 
 
 @socketio.on("pause")
@@ -1438,11 +1512,15 @@ def on_pause():
 
 
 @socketio.on("cancel")
-def on_cancel():
-    _active_session["pause_requested"] = True
-    state: SessionState | None = _active_session.get("state")
-    if state is not None:
-        state.delete()
+def on_cancel(data=None):
+    if _active_session["running"]:
+        # The job removes its own progress file once it has stopped, or its last save would bring it back.
+        _active_session.update(cancelled=True, pause_requested=True)
+        socketio.emit("pause_acknowledged", {})
+        return
+    mo2_path = ((data or {}).get("mo2_path") or "").strip()
+    if mo2_path:
+        (Path(mo2_path) / "mods" / OUTPUT_MOD_NAME / "_session_state.json").unlink(missing_ok=True)
     socketio.emit("cancelled", {})
 
 
@@ -1516,8 +1594,13 @@ def on_regenerate_voice(data):
         })
         return
 
-    socketio.emit("regen_started", {"key": key, "stem": stem})
     engine_name = _resolve_engine()
+    try:
+        job = Job("单句重制")
+    except JobBusy as exc:
+        socketio.emit("regen_failed", {"key": key, "stem": stem, "message": str(exc)})
+        return
+    socketio.emit("regen_started", {"key": key, "stem": stem})
 
     def worker():
         try:
@@ -1549,6 +1632,8 @@ def on_regenerate_voice(data):
         except Exception as exc:
             logger.exception("regenerate_single_file failed")
             socketio.emit("regen_failed", {"key": key, "stem": stem, "message": str(exc)})
+        finally:
+            job.release()
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1567,12 +1652,12 @@ def on_delete_voice(data):
 
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
     selections_path = output_dir / "user_selections.json"
-    user_sel = UserSelections.load_or_create(selections_path)
     try:
-        deleted = delete_generated_voice(
-            stem=stem, voice_type=voice_type, plugin=plugin,
-            output_mod_dir=output_dir, user_selections=user_sel,
-        )
+        with Job("删除语音"):
+            deleted = delete_generated_voice(
+                stem=stem, voice_type=voice_type, plugin=plugin, output_mod_dir=output_dir,
+                user_selections=UserSelections.load_or_create(selections_path),
+            )
         socketio.emit("delete_complete", {"key": key, "stem": stem, "deleted": deleted})
     except Exception as exc:
         logger.exception("delete_generated_voice failed")
@@ -1608,6 +1693,10 @@ def on_open_filter_csv(data):
 
 @socketio.on("check_resume")
 def on_check_resume(data):
+    if _active_session["running"]:
+        # The page was reloaded or opened again while a batch runs.
+        socketio.emit("job_running", {"plan": _active_session["plan"]})
+        return
     mo2_path = Path(data.get("mo2_path", ""))
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
     state_path = output_dir / "_session_state.json"
@@ -1620,6 +1709,16 @@ def on_check_resume(data):
         })
     else:
         socketio.emit("no_resume", {})
+
+
+def trim_caches() -> None:
+    """Decoded audio is rebuilt when needed, so keep only the newest part of it."""
+    for folder, limit_gb in ((da.CACHE / "pcm", 1), (da.CACHE / "dry", 10), (AUDIO_CACHE_DIR, .5),
+                             (PROJECT_ROOT / "temp_processing" / "voice_bank", .5)):
+        try:
+            da.trim_folder(folder, int(limit_gb * 2**30))
+        except OSError:
+            logger.warning("Could not trim %s", folder, exc_info=True)
 
 
 def _find_available_port(host: str, preferred_port: int, max_tries: int = 20) -> int:
@@ -1654,6 +1753,7 @@ def main(host: str = "127.0.0.1", port: int = 5000):
 
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
+    threading.Thread(target=trim_caches, daemon=True).start()
     socketio.run(app, host=args.host, port=actual_port)
 
 

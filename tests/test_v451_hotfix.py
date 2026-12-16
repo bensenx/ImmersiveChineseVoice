@@ -400,7 +400,7 @@ def started(sandbox, monkeypatch):
         return seen
     seen["state"] = sandbox.output_mod_dir / "_session_state.json"
     yield start
-    web_ui._active_session.clear()
+    web_ui._active_session.update(state=None, thread=None, running=False, cancelled=False, pause_requested=False)
 
 
 def test_resume_restores_every_selection(started):

@@ -147,6 +147,12 @@ The bank is sized to `TARGET_SECONDS = 14.0` because `infer_v2.py` truncates the
 
 `should_generate()` must be given the artifact that actually survives a run — the **`.fuz`** for the Web UI path, since `run_generation` deletes its `_wav` working tree on completion.
 
+### Load Order, Scans and the Job Lock (4.6)
+- **Dialogue text follows the plugin load order, not MO2's mod order.** `mo2_pipeline._plugins_low_to_high` sorts by `MO2Config.load_plugin_order()` (`loadorder.txt` + `plugins.txt`). MO2's mod order only picks which copy of a same-named plugin or `Strings` file is used. Overridden copies and inactive plugins stay as the lowest-ranked fallback so coverage never drops.
+- **`refresh_scans()` drops every scan and text cache.** Call it wherever the user asks to look again. Nothing else notices a file added to an enabled mod.
+- **Take `job_lock.Job(name)` at entry points** (web handlers, `icv_ctl._JOBS`) for anything that uses the GPU or rewrites generated files. It is not re-entrant, so never take it inside library functions. Release it before emitting the final event, because the page may start the next job at once.
+- **`model_files.py` lists the files a complete model needs.** The installer, `resolve_hf_snapshot` and the web UI share it.
+
 ### Testing
 ```
 uv run pytest              # 138 tests, ~12s; gpu/external markers excluded by default

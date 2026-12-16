@@ -27,6 +27,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from job_lock import Job, JobBusy  # noqa: E402
 from tts_engine import DEFAULT_ENGINE, USER_FACING_ENGINES  # noqa: E402
 from voice_studio import (  # noqa: E402
     StudioJob, parse_line_table, reference_from_recordings, reference_from_voice_type,
@@ -103,11 +104,16 @@ def main() -> int:
         else:
             logger.info("[%s %d/%d] %s", stage, n, total, name)
 
-    results = synthesize(StudioJob(
-        lines=lines, plugin=args.plugin, voice_type=args.voice_type,
-        reference=reference, output_dir=out_dir,
-        engine_name=args.engine, speed=args.speed,
-    ), progress=progress)
+    try:
+        with Job("新台词工坊"):
+            results = synthesize(StudioJob(
+                lines=lines, plugin=args.plugin, voice_type=args.voice_type,
+                reference=reference, output_dir=out_dir,
+                engine_name=args.engine, speed=args.speed,
+            ), progress=progress)
+    except JobBusy as exc:
+        logger.error("%s", exc)
+        return 1
 
     ok = [r for r in results if r.ok]
     print(f"\n{len(ok)}/{len(results)} line(s) generated -> "

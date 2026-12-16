@@ -1279,10 +1279,15 @@ function renderVoiceList() {
   attachDampedWheel(container);
 }
 
+// The server keeps saved verdicts it is not told about, so removing one has to be sent.
+function clearVerdict(k) {
+  state.perFileSelections[k] = "clear";
+}
+
 function bulkSetReviewVerdict(items, verdict) {
   for (const it of items) {
     const k = itemKey(it);
-    if (verdict === "default") delete state.perFileSelections[k];
+    if (verdict === "default") clearVerdict(k);
     else state.perFileSelections[k] = verdict;
     const row = document.querySelector(`#voice-list .voice-row[data-key="${CSS.escape(k)}"]`);
     if (row) {
@@ -1416,7 +1421,7 @@ function buildVoiceRow(item) {
   skipCb.title = t("step3.header_skip_tooltip");
   skipCb.addEventListener("change", () => {
     if (skipCb.checked) state.perFileSelections[k] = "skip";
-    else delete state.perFileSelections[k];
+    else clearVerdict(k);
     row.classList.toggle("skipped", skipCb.checked);
     updateReviewSummary();
     refreshGroupCounts();
@@ -3064,6 +3069,16 @@ socket.on("paused", ({ completed, total }) => {
   showStep("step-config");
 });
 
+socket.on("pause_acknowledged", () => showToast(t("step4.stopping_alert"), 6000));
+
+socket.on("job_running", ({ plan }) => {
+  if (state.processing) return;
+  state.processing = true;
+  resetProgressUI();
+  if (plan) renderPlan(plan);
+  showStep("step-process");
+});
+
 socket.on("cancelled", () => {
   state.processing = false;
   showToast(t("step4.cancelled_alert"));
@@ -3096,7 +3111,9 @@ socket.on("verified", ({done,total})=>{
   if(label)label.textContent=(CURRENT_LANG==="zh"?"已封装校验 ":"Verified ")+done+" / "+total;
 });
 
-socket.on("work_planned", ({ total, todo, verified, skipped_existing, engine, batch_plan, eta_display }) => {
+socket.on("work_planned", renderPlan);
+
+function renderPlan({ total, todo, verified, skipped_existing, engine, batch_plan, eta_display }) {
   document.getElementById("kpi-proc-eta").textContent=eta_display||"—";
   const log = document.getElementById("process-log");
   const line = document.createElement("div");
@@ -3104,7 +3121,7 @@ socket.on("work_planned", ({ total, todo, verified, skipped_existing, engine, ba
   document.getElementById("verified-count").textContent =
     (CURRENT_LANG==="zh"?"已封装校验 ":"Verified ")+(verified ?? total-todo)+" / "+total;
   log.appendChild(line);
-});
+}
 
 socket.on("complete", (payload) => {
   state.processing = false;
@@ -3168,7 +3185,7 @@ document.getElementById("btn-resume-continue").addEventListener("click", () => {
 });
 
 document.getElementById("btn-resume-fresh").addEventListener("click", () => {
-  socket.emit("cancel");
+  socket.emit("cancel", { mo2_path: state.config.mo2_path });
   document.getElementById("resume-modal").classList.add("hidden");
 });
 

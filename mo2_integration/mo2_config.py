@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import configparser
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,6 +114,32 @@ class MO2Config:
                 ))
                 priority += 1
         return mods
+
+    def load_plugin_order(self) -> list[str]:
+        """Active plugin names in lower case, in game load order (a later plugin wins)."""
+        listed = self._profile_lines("loadorder.txt")
+        enabled = self._profile_lines("plugins.txt")
+        # Skyrim SE marks active plugins with '*'. Base game and Creation Club plugins are
+        # always active and appear only in loadorder.txt.
+        inactive = {line.lower() for line in enabled if not line.startswith("*")}
+        active = [line[1:].lower() for line in enabled if line.startswith("*")]
+        order = [name.lower() for name in listed]
+        known = set(order)
+        order += [name for name in active if name not in known]
+        return [name for name in order if name not in inactive]
+
+    def _profile_lines(self, filename: str) -> list[str]:
+        path = self.profile_dir / filename
+        if not path.is_file():
+            return []
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # MO2 writes plugins.txt in the Windows code page.
+            text = raw.decode("mbcs" if os.name == "nt" else "gb18030", errors="replace")
+        lines = (line.strip() for line in text.splitlines())
+        return [line for line in lines if line and not line.startswith("#")]
 
     def load_vanilla_archives(self) -> list[str]:
         """Parse archives.txt for vanilla BSA filenames."""

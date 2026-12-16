@@ -74,6 +74,29 @@ def read_json(path, default=None):
         return {} if default is None else default
 
 
+def trim_folder(folder, limit):
+    """Delete the oldest files until the folder is within `limit` bytes. Returns bytes freed."""
+    files = []
+    for path, _, names in os.walk(folder):
+        for name in names:
+            try:
+                st = os.stat(os.path.join(path, name))
+            except OSError:
+                continue
+            files.append((st.st_mtime, st.st_size, os.path.join(path, name)))
+    excess = sum(size for _, size, _ in files) - limit
+    freed = 0
+    for _, size, path in sorted(files):
+        if freed >= excess:
+            break
+        try:
+            os.unlink(path)
+            freed += size
+        except OSError:
+            continue  # in use
+    return freed
+
+
 def wav_bytes(samples, rate):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
