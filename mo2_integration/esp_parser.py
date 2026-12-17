@@ -359,7 +359,7 @@ def read_bsa_ilstrings(bsa_path: Path) -> dict[str, dict[int, str]]:
     return tables
 
 
-# Cache pre-indexed `Strings/` & `.bsa` roots by `(root_count, first_root, last_root)` to avoid
+# Cache pre-indexed `Strings/` & `.bsa` roots by the ordered root list to avoid
 # re-walking 1,850+ MO2 mod directories on Step 2 -> Step 3 -> Step 4 transitions.
 _STRINGS_ROOT_INDEX_CACHE: dict[tuple, "_StringsRootIndex"] = {}
 
@@ -367,7 +367,7 @@ _STRINGS_ROOT_INDEX_CACHE: dict[tuple, "_StringsRootIndex"] = {}
 def _get_strings_root_index(search_roots: list[Path]) -> "_StringsRootIndex":
     if not search_roots:
         return _StringsRootIndex([])
-    sig = (len(search_roots), str(search_roots[0]), str(search_roots[-1]))
+    sig = tuple(map(str, search_roots))
     cached = _STRINGS_ROOT_INDEX_CACHE.get(sig)
     if cached is not None:
         return cached
@@ -503,13 +503,9 @@ def _find_strings_for_plugin(
     if root_index is not None:
         # Fast O(1) indexed lookup
         seen_bsas: set[Path] = set()
-        candidate_bsas: list[Path] = [
-            plugin_path.parent / "Skyrim - Interface.bsa",
-            plugin_path.parent / f"{Path(canon_name).stem}.bsa",
-            plugin_path.parent / f"{Path(canon_name).stem} - Interface.bsa",
-        ]
-        for bname in bsa_names:
-            candidate_bsas.extend(root_index.bsa_by_name.get(bname, ()))
+        candidate_bsas = [p for name in bsa_names for p in root_index.bsa_by_name.get(name, ())]
+        # The plugin's own folder ranks by its place in the roots. Outside them it is a last resort.
+        candidate_bsas += [plugin_path.parent / name for name in bsa_names]
         for bsa_p in candidate_bsas:
             if bsa_p in seen_bsas or not bsa_p.is_file():
                 continue
@@ -518,26 +514,25 @@ def _find_strings_for_plugin(
                 if fname_l.startswith(f"{stem_low}_"):
                     ingest_table(tbl, overwrite=False)
 
-        seen_files: set[Path] = set()
+        # Roots are indexed from high to low priority, and the last table read wins.
+        files = list(reversed(root_index.ilstrings_by_stem.get(stem_low, ())))
+        indexed = set(files)
         local_sdir = plugin_path.parent / "Strings"
         if local_sdir.is_dir():
             try:
                 for f in local_sdir.iterdir():
                     low = f.name.lower()
                     if f.is_file() and low.startswith(f"{stem_low}_") and _is_relevant_ilstrings_filename(low):
-                        seen_files.add(f)
-                        ingest_table(load_string_table(f), overwrite=True)
+                        if f not in indexed:
+                            files.insert(0, f)
             except OSError:
                 pass
-        # Roots are indexed from high to low priority, and the last table read wins.
-        for f in reversed(root_index.ilstrings_by_stem.get(stem_low, ())):
-            if f not in seen_files:
-                seen_files.add(f)
-                ingest_table(load_string_table(f), overwrite=True)
+        for f in files:
+            ingest_table(load_string_table(f), overwrite=True)
         return cn_table, en_table
 
     # Fallback unindexed lookup for direct single-plugin callers
-    all_roots = [plugin_path.parent, *[Path(r) for r in search_roots]]
+    all_roots = list(dict.fromkeys([*map(Path, search_roots), plugin_path.parent]))
     seen_bsas = set()
     for rdir in all_roots:
         if not rdir.is_dir():
@@ -556,16 +551,9 @@ def _find_strings_for_plugin(
                 if fname_l.startswith(f"{stem_low}_"):
                     ingest_table(tbl, overwrite=False)
 
-    candidate_dirs = [plugin_path.parent / "Strings", plugin_path.parent / "strings"]
-    for root in reversed(search_roots):
-        candidate_dirs.append(Path(root) / "Strings")
-        candidate_dirs.append(Path(root) / "strings")
-
-    seen_dirs: set[Path] = set()
-    for sdir in candidate_dirs:
-        if not sdir.is_dir() or sdir in seen_dirs:
+    for sdir in (root / "Strings" for root in reversed(all_roots)):
+        if not sdir.is_dir():
             continue
-        seen_dirs.add(sdir)
         try:
             entries = list(sdir.iterdir())
         except OSError:

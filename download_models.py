@@ -74,10 +74,7 @@ def _is_present(engine: str, cache_dir: Path) -> bool:
     if engine == "qa":
         return any(_qa_ready(p) for p in cache_dir.glob("models--" + QA_REPO.replace("/", "--") + "/snapshots/*"))
     if engine == "voxcpm":
-        return (
-            _hub_cache_ready(cache_dir, "openbmb", "VoxCPM2")
-            or not model_files.missing(cache_dir, model_files.VOXCPM)
-        )
+        return _hub_cache_ready(cache_dir, "openbmb", "VoxCPM2")
     if engine == "qwen":
         return _hub_cache_ready(cache_dir, "Qwen", "Qwen3-TTS-12Hz-1.7B-Base")
     if engine == "qwen_design":
@@ -87,9 +84,7 @@ def _is_present(engine: str, cache_dir: Path) -> bool:
     if engine == "fish":
         return (cache_dir / "codec.pth").exists()
     if engine == "indextts2":
-        hf_sub = cache_dir / "hf_cache" if cache_dir.name != "hf_cache" else cache_dir
-        ckpt_root = cache_dir if cache_dir.name != "hf_cache" else cache_dir.parent
-        return not model_files.missing(ckpt_root, model_files.INDEXTTS2) and _hub_cache_ready(hf_sub, "facebook", "w2v-bert-2.0")
+        return model_files.indextts2_ready(cache_dir if cache_dir.name != "hf_cache" else cache_dir.parent)
     return False
 
 

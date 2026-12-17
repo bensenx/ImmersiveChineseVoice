@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from flask import Flask, abort, has_request_context, jsonify, request, send_file, send_from_directory
 from flask_socketio import SocketIO
 
 import director_audio as da
@@ -65,8 +65,9 @@ from mo2_pipeline import (
     save_text_override,
     _lookup_3tuple_or_stem,
 )
-from tts_engine import DEFAULT_ENGINE, USER_FACING_ENGINES, resolve_hf_snapshot
+from tts_engine import DEFAULT_ENGINE, USER_FACING_ENGINES, cosyvoice3_model, resolve_hf_snapshot
 from utils import (
+    check_path_part,
     FFMPEG_EXE,
     GenerationManifest,
     RUNALIP_EXE,
@@ -202,26 +203,15 @@ def _engine_status() -> dict:
     def venv(folder: str) -> bool:
         return (base / folder / ".venv" / "Scripts" / "python.exe").exists()
 
-    cosy_ckpt = base / "cosyvoice" / "checkpoints" / "Fun-CosyVoice3-0.5B"
-    cosy_weights = (
-        not model_files.missing(cosy_ckpt, model_files.COSYVOICE3)
-        or _hf_model_present(
-            base / "cosyvoice" / "hf_cache",
-            "models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512",
-        )
-    )
-
     def status(folder: str, weights: bool) -> dict:
         return {"venv": venv(folder), "weights": bool(weights)}
 
     return {
-        "indextts2": status("index-tts", not model_files.missing(
-            base / "index-tts" / "checkpoints", model_files.INDEXTTS2)),
-        "voxcpm": status("voxcpm", (
-            _hf_model_present(base / "voxcpm" / "hf_cache", "models--openbmb--VoxCPM2")
-            or not model_files.missing(base / "voxcpm" / "hf_cache", model_files.VOXCPM)
+        "indextts2": status("index-tts", model_files.indextts2_ready(base / "index-tts" / "checkpoints")),
+        "voxcpm": status("voxcpm", _hf_model_present(
+            base / "voxcpm" / "hf_cache", "models--openbmb--VoxCPM2"
         )),
-        "cosyvoice3": status("cosyvoice", cosy_weights),
+        "cosyvoice3": status("cosyvoice", cosyvoice3_model(base / "cosyvoice")[0]),
         "qwen": status("qwen-tts", _hf_model_present(
             base / "qwen-tts" / "hf_cache", "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base"
         )),
@@ -731,16 +721,29 @@ def api_pack_archive():
     output_dir = Path(mo2_path) / "mods" / OUTPUT_MOD_NAME
     target = (PROJECT_ROOT / "Output_CN" / archive_name) if archive_name else None
     try:
-        keys = None
+        keys = accept = None
+        changed = []
         if body.get("approved_only"):
             rows = _run_in_native_thread(_collect_preview_items, Path(mo2_path), "")
-            keys = {r["key"] for r in rows["items"] if r["review"] == "approved"
+            keys = {r["key"]: r for r in rows["items"] if r["review"] == "approved"
                     and r["has_lip"] and "decode_failed" not in r["flags"]}
             if not keys:
                 return jsonify(ok=False, message="没有可发布的已通过条目"), 400
-        built = _run_in_native_thread(pack_output_archive, output_dir, archive_path=target,
-                                      plugins=plugins, allowed_keys=keys)
-        return jsonify({"ok": True, "archive_path": str(built)})
+
+            def accept(key, copied):
+                # A running batch may have replaced the file since it was approved.
+                same = review.is_revision(keys[key], copied)
+                if not same:
+                    changed.append(key)
+                return same
+        try:
+            built = _run_in_native_thread(pack_output_archive, output_dir, archive_path=target, plugins=plugins,
+                                          allowed_keys=set(keys) if keys else None, accept=accept)
+        except ValueError:
+            if not changed:
+                raise
+            return jsonify(ok=False, message="已通过的语音在导出时被重新生成，请复核后再导出"), 409
+        return jsonify({"ok": True, "archive_path": str(built), "skipped_changed": changed})
     except Exception as exc:
         logger.exception("Archive packing failed")
         return jsonify({"ok": False, "message": str(exc)}), 500
@@ -769,26 +772,26 @@ def api_studio_synthesize():
     if not lines:
         return jsonify({"ok": False, "message": "未解析到有效台词行"}), 400
 
-    ref_p: Path | None = None
-    if not designed_voice_id:
-        cand_p = Path(ref_path_raw)
-        if cand_p.is_dir():
-            pooled = AUDITION_DIR / f"studio_bank_{voice_type}.wav"
-            built_ref = reference_from_recordings([cand_p], pooled)
-            if not built_ref:
-                return jsonify({"ok": False, "message": f"目录中未找到可用参考音频: {cand_p}"}), 400
-            ref_p = built_ref
-        elif not cand_p.is_file():
-            return jsonify({"ok": False, "message": f"参考音频文件不存在: {cand_p}"}), 400
-        else:
-            ref_p = cand_p
-
     out_dir = Path(output_dir_raw)
     try:
         lock = Job("新台词工坊")
     except JobBusy as exc:
         return jsonify(ok=False, message=str(exc)), 409
     try:
+        ref_p: Path | None = None
+        if not designed_voice_id:
+            cand_p = Path(ref_path_raw)
+            if cand_p.is_dir():
+                # Written under the lock: another job may be reading the same file.
+                check_path_part(voice_type, "语音类型")
+                pooled = AUDITION_DIR / f"studio_bank_{voice_type}.wav"
+                ref_p = reference_from_recordings([cand_p], pooled)
+                if not ref_p:
+                    return jsonify({"ok": False, "message": f"目录中未找到可用参考音频: {cand_p}"}), 400
+            elif not cand_p.is_file():
+                return jsonify({"ok": False, "message": f"参考音频文件不存在: {cand_p}"}), 400
+            else:
+                ref_p = cand_p
         job = StudioJob(
             extras={"perf": _load_config().get("perf") or {}},
             lines=lines,
@@ -1001,7 +1004,13 @@ _active_session: dict = {
     "running": False,
     "plan": None,
     "thread": None,
+    "mo2_path": "",
 }
+
+
+def _reply(event: str, payload: dict) -> None:
+    """Answer only the window that asked. Others may be following a batch."""
+    socketio.emit(event, payload, to=getattr(request, "sid", None) if has_request_context() else None)
 
 
 @socketio.on("connect")
@@ -1271,10 +1280,11 @@ def on_start_process(data):
     try:
         job = Job("批量配音")
     except JobBusy as exc:
-        socketio.emit("error", {"message": str(exc), "recoverable": True})
+        _reply("error", {"message": str(exc), "recoverable": True})
         return
     # Reset here, not after the list is built, so a pause pressed meanwhile still counts.
-    _active_session.update(state=None, pause_requested=False, cancelled=False, running=True, plan=None)
+    _active_session.update(state=None, pause_requested=False, cancelled=False, running=True, plan=None,
+                           mo2_path=str(data.get("mo2_path") or ""))
 
     def finish(event):
         # Release first. The page may start the next job as soon as it hears the result.
@@ -1513,15 +1523,26 @@ def on_pause():
 
 @socketio.on("cancel")
 def on_cancel(data=None):
-    if _active_session["running"]:
+    """Stop the running batch or, given `mo2_path`, throw away the saved progress found there."""
+    mo2_path = ((data or {}).get("mo2_path") or "").strip()
+    if _active_session["running"] and not mo2_path:
         # The job removes its own progress file once it has stopped, or its last save would bring it back.
         _active_session.update(cancelled=True, pause_requested=True)
         socketio.emit("pause_acknowledged", {})
         return
-    mo2_path = ((data or {}).get("mo2_path") or "").strip()
     if mo2_path:
+        if _active_session["running"] and os.path.normcase(os.path.abspath(mo2_path)) == os.path.normcase(
+                os.path.abspath(_active_session.get("mo2_path") or "")):
+            # An old window asks about progress that a batch has picked up since.
+            _reply("job_running", {"plan": _live_plan()})
+            return
         (Path(mo2_path) / "mods" / OUTPUT_MOD_NAME / "_session_state.json").unlink(missing_ok=True)
-    socketio.emit("cancelled", {})
+    _reply("cancelled", {})
+
+
+def _live_plan() -> dict | None:
+    plan, session = _active_session["plan"], _active_session["state"]
+    return {**plan, "verified": len(session.completed_files)} if plan and session else plan
 
 
 def _collect_preview_items(mo2_path: Path, csv_path_raw: str) -> dict:
@@ -1695,20 +1716,20 @@ def on_open_filter_csv(data):
 def on_check_resume(data):
     if _active_session["running"]:
         # The page was reloaded or opened again while a batch runs.
-        socketio.emit("job_running", {"plan": _active_session["plan"]})
+        _reply("job_running", {"plan": _live_plan()})
         return
     mo2_path = Path(data.get("mo2_path", ""))
     output_dir = mo2_path / "mods" / OUTPUT_MOD_NAME
     state_path = output_dir / "_session_state.json"
     state = SessionState.load(state_path)
     if state and state.status in (SessionStatus.IN_PROGRESS, SessionStatus.PAUSED):
-        socketio.emit("resume_prompt", {
+        _reply("resume_prompt", {
             "completed": len(state.completed_files),
             "total": len(state.work_list),
             "paused_at": state.paused_at,
         })
     else:
-        socketio.emit("no_resume", {})
+        _reply("no_resume", {})
 
 
 def trim_caches() -> None:

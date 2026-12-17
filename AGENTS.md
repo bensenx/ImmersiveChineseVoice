@@ -133,6 +133,13 @@ Two more Runalip CSV gotchas (also silent failures with "Can't find file" entrie
 - **Voice-type folders may legitimately start with `_`** (some mods, e.g. `_FemaleUniqueOnean`). The underscore is part of the on-disk folder name — preserve it verbatim. Don't strip or normalise it in the CSV.
 - The `[Runalip] Error the file ".../FaceFXWrapper.exe" does not fit.` line is a **non-fatal** CRC32 hash mismatch warning per Perchik71's forum discussion — ignore it; it does not affect lip generation.
 
+### Load Order, Scans and the Job Lock (4.6)
+- **Dialogue text follows the plugin load order, not MO2's mod order.** `mo2_pipeline._plugins_low_to_high` sorts by `MO2Config.load_plugin_order()` (`loadorder.txt` + `plugins.txt`). MO2's mod order only picks which copy of a same-named plugin or `Strings` file is used. Overridden copies and inactive plugins stay as the lowest-ranked fallback so coverage never drops.
+- **`refresh_scans()` drops every scan and text cache.** Call it wherever the user asks to look again. Nothing else notices a file added to an enabled mod.
+- **Take `job_lock.Job(name)` at entry points** (web handlers, `icv_ctl._JOBS`) for anything that uses the GPU or rewrites generated files. It is not re-entrant, so never take it inside library functions. Release it before emitting the final event, because the page may start the next job at once.
+- **`model_files.py` lists the files a complete model needs.** The installer, `resolve_hf_snapshot` and the web UI share it.
+- **`csv_sync` may only undo its own changes.** `Input/Whitelist.csv` and `Output_CN/Special.csv` hold rows typed by hand. `UserSelections.whitelist_added` and `special_before` record what the sync added or overwrote.
+
 ### CSV Encoding
 All CSV files must use **`utf-8-sig`** encoding (BOM) for compatibility with Chinese characters and Excel.
 

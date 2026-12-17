@@ -47,6 +47,10 @@ def _write(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
     atomic_write(path, buf.getvalue().encode("utf-8-sig"))
 
 
+def _has_notes(row: dict, own_columns) -> bool:
+    return any((v or "").strip() for k, v in row.items() if k not in own_columns)
+
+
 def sync_selections_to_csv(
     selections: UserSelections,
     special_csv: Path,
@@ -57,11 +61,13 @@ def sync_selections_to_csv(
     existing_fields, existing = _read_existing(special_csv)
     fields = existing_fields or list(SPECIAL_HEADERS)
     fields += [h for h in SPECIAL_HEADERS[:4] if h not in fields]
+    tracked = (dict(selections.special_before), set(selections.whitelist_added))
     for key in selections.dropped_skips:
         row = existing.get(key)
+        before = selections.special_before.pop(key, None)
         if row and (row.get("State") or "").strip() in _SYNC_STATES:
-            if any((v or "").strip() for k, v in row.items() if k not in SPECIAL_HEADERS[:4]):
-                row["State"] = ""  # a filter row with text of its own, so only take back our mark
+            if before is not None or _has_notes(row, SPECIAL_HEADERS[:4]):
+                row["State"] = before or ""  # the row was there before us, so only take back our mark
             else:
                 del existing[key]
 
@@ -70,6 +76,9 @@ def sync_selections_to_csv(
         vt_out = entry.voice_type or vt
         pl_out = entry.plugin or p
         map_key = f"{pl_out.lower()}/{vt_out.lower()}/{bare_stem.lower()}" if (pl_out or vt_out) else bare_stem
+        state = (existing[map_key].get("State") or "").strip() if map_key in existing else None
+        if state not in _SYNC_STATES:
+            selections.special_before[key] = state
         if map_key not in existing:
             existing[map_key] = {k: "" for k in fields}
         existing[map_key]["File Name"] = bare_stem
@@ -83,16 +92,23 @@ def sync_selections_to_csv(
     fields = existing_fields or list(WHITELIST_HEADERS)
     fields += [h for h in WHITELIST_HEADERS if h not in fields]
     for key in selections.dropped_forces:
-        existing.pop(key, None)
+        # Rows typed by hand look the same as ours, so remove only those known to be ours.
+        if key in selections.whitelist_added and key in existing and not _has_notes(existing[key], WHITELIST_HEADERS):
+            del existing[key]
+        selections.whitelist_added.discard(key)
 
     for key, entry in list(selections._force.items()):
         p, vt, bare_stem = split_voice_key(key)
         vt_out = entry.voice_type or vt
         pl_out = entry.plugin or p
         map_key = f"{pl_out.lower()}/{vt_out.lower()}/{bare_stem.lower()}" if (pl_out or vt_out) else bare_stem
-        if map_key not in existing:
-            existing[map_key] = {k: "" for k in fields}
+        if map_key in existing:
+            continue
+        selections.whitelist_added.add(key)
+        existing[map_key] = {k: "" for k in fields}
         existing[map_key]["File Name"] = bare_stem
         existing[map_key]["Voice Type"] = vt_out
         existing[map_key]["Plugin"] = pl_out
     _write(whitelist_csv, fields, list(existing.values()))
+    if tracked != (selections.special_before, selections.whitelist_added):
+        selections.save()

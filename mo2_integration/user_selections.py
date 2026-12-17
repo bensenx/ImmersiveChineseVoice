@@ -63,6 +63,10 @@ class UserSelections:
         #: Keys removed since loading. The CSV sync uses them to take its own rows out again.
         self.dropped_skips: set[str] = set()
         self.dropped_forces: set[str] = set()
+        #: What the CSV sync changed: the State a Special.csv row had before (None = row added by us),
+        #: and the Whitelist.csv rows it added. Undoing a choice must not touch anything else.
+        self.special_before: dict[str, str | None] = {}
+        self.whitelist_added: set[str] = set()
 
     @classmethod
     def load_or_create(cls, path: Path) -> "UserSelections":
@@ -79,6 +83,8 @@ class UserSelections:
                 for k, v in data.get("force_generate", {}).items()
             }
             obj._cleared = set(data.get("cleared", []))
+            obj.special_before = dict(data.get("special_before", {}))
+            obj.whitelist_added = set(data.get("whitelist_added", []))
         except (AttributeError, TypeError, ValueError) as exc:
             raise StateFileError(f"{path} 中的选择记录无效（{exc}）。请修复该文件，或改名备份后重试。") from exc
         return obj
@@ -89,6 +95,8 @@ class UserSelections:
             "skipped": {k: v.to_dict() for k, v in self._skipped.items()},
             "force_generate": {k: v.to_dict() for k, v in self._force.items()},
             "cleared": sorted(self._cleared),
+            "special_before": self.special_before,
+            "whitelist_added": sorted(self.whitelist_added),
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }
         from director_audio import save_json
@@ -100,8 +108,6 @@ class UserSelections:
             plugin, voice_type, stem = split_voice_key(stem)
         key = _selection_key(stem, voice_type, plugin)
         self._drop(self._force, self.dropped_forces, key)
-        if key != stem:
-            self._drop(self._force, self.dropped_forces, stem)
         self._cleared.discard(key)
         self.dropped_skips.discard(key)
         self._skipped[key] = SelectionEntry(voice_type=voice_type, plugin=plugin, reason=reason)
@@ -112,8 +118,6 @@ class UserSelections:
             plugin, voice_type, stem = split_voice_key(stem)
         key = _selection_key(stem, voice_type, plugin)
         self._drop(self._skipped, self.dropped_skips, key)
-        if key != stem:
-            self._drop(self._skipped, self.dropped_skips, stem)
         self._cleared.discard(key)
         self.dropped_forces.discard(key)
         self._force[key] = SelectionEntry(voice_type=voice_type, plugin=plugin, reason=reason)
@@ -147,7 +151,8 @@ class UserSelections:
         if plugin or voice_type:
             key = make_voice_key(plugin, voice_type, stem)
             entry = self._skipped.get(key)
-            if entry is not None or key in self._cleared:
+            # An old bare-stem entry covers every speaker except those decided on their own.
+            if entry is not None or key in self._cleared or key in self._force:
                 return entry
         return self._skipped.get(stem) or self._skipped.get(stem.lower())
 
@@ -158,6 +163,6 @@ class UserSelections:
         if plugin or voice_type:
             key = make_voice_key(plugin, voice_type, stem)
             entry = self._force.get(key)
-            if entry is not None or key in self._cleared:
+            if entry is not None or key in self._cleared or key in self._skipped:
                 return entry
         return self._force.get(stem) or self._force.get(stem.lower())

@@ -1,6 +1,6 @@
 # Immersive Chinese Voice
 
-## 本地配音导演 · 4.5
+## 本地配音导演 · 4.6
 
 首次使用请先运行 `install_dependencies.bat`，安装需要的语音引擎和权重。本体包不含模型。使用「全量中文转写」前，可运行 `install_qa_model.bat`，约 1.6 GB，已缓存则跳过。已有本地模型时，可将 `ICV_QA_MODEL` 指向完整的 faster-whisper 模型目录。启动工坊后在「预览与质检」复核旧包。无需单独启动 Agent。
 

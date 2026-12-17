@@ -98,6 +98,9 @@ def _install_engine(root, name, *, with_model=True):
             "indextts2": model_files.INDEXTTS2, "voxcpm": model_files.VOXCPM,
             "cosyvoice3": model_files.COSYVOICE3, "qwen": model_files.QWEN,
         }.get(name, ("model.pth",)))
+        if name == "indextts2":
+            for repo, names in model_files.INDEXTTS2_HUB.items():
+                _write_weights(root / folder / model_rel / "hf_cache" / repo / "snapshots" / "rev1", names)
 
 
 def _write_weights(folder, names):

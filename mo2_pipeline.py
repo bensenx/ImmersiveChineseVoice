@@ -1681,6 +1681,8 @@ def run_generation(
     # Runalip has a fixed time limit per call, so a large backlog must go through in pieces.
     step = lip_pack_batch_size if lip_pack_batch_size > 0 else DEFAULT_LIP_PACK_BATCH_SIZE
     for start in range(0, len(stranded), step):
+        if should_pause and should_pause():
+            break  # the finished takes stay on disk for the next run
         finish_batch(stranded[start:start + step], recovering=True)
 
     # Pre-filter remaining items & cluster by (plugin, voice_type) for maximum GPU speaker cache hits
@@ -3153,8 +3155,12 @@ def pack_output_archive(
     plugins: list[str] | None = None,
     voice_types: list[str] | None = None,
     allowed_keys: set[str] | None = None,
+    accept: Callable[[str, Path], bool] | None = None,
 ) -> Path:
-    """Package generated voice files from `output_mod_dir` into a `.7z` or `.zip` release."""
+    """Package generated voice files from `output_mod_dir` into a `.7z` or `.zip` release.
+
+    `accept` sees each copied file, so a check on it holds for exactly the bytes that ship.
+    """
     output_mod_dir = Path(output_mod_dir)
     if not output_mod_dir.exists():
         raise FileNotFoundError(f"Output directory does not exist: {output_mod_dir}")
@@ -3168,7 +3174,7 @@ def pack_output_archive(
     plugin_filter = {p.strip().lower() for p in plugins if p and p.strip()} if plugins else None
     vt_bare, vt_scoped = normalize_voicetype_filters(voice_types)
     norm_keys = {k.lower() for k in allowed_keys} if allowed_keys is not None else None
-    has_subfilter = bool(vt_bare or vt_scoped or norm_keys is not None)
+    has_subfilter = bool(vt_bare or vt_scoped or norm_keys is not None or accept)
 
     with tempfile.TemporaryDirectory() as stage_str:
         stage = Path(stage_str)
@@ -3200,6 +3206,8 @@ def pack_output_archive(
                     dst = stage / "sound" / "voice" / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(fuz_p, dst)
+                    if accept and not accept(key, dst):
+                        dst.unlink()
 
         for extra_sub in (("Sound", "DBVO"), ("sound", "fx")):
             extra_src = output_mod_dir.joinpath(*extra_sub)

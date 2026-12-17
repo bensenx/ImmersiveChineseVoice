@@ -2561,7 +2561,9 @@ document.getElementById("btn-export-confirm").addEventListener("click", async ()
     });
     const data = await res.json();
     if (res.ok && data.ok) {
-      const msg = `✅ 已成功导出语音包：${data.archive_path}`;
+      const changed = (data.skipped_changed || []).length;
+      const msg = `✅ 已成功导出语音包：${data.archive_path}` +
+        (changed ? `（${changed} 条在通过后被重新生成，未导出，请复核）` : "");
       const outerStatus = document.getElementById("export-status");
       if (outerStatus) outerStatus.textContent = msg;
       showToast(msg, 6500);
@@ -3242,5 +3244,6 @@ document.addEventListener("keydown", (e) => {
   if (!state.config.mo2_path) {
     detectMo2Instances(true);
   }
-  showStep("step-config");
+  // The server may already have reported a running batch.
+  if (!state.processing) showStep("step-config");
 })();

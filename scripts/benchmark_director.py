@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 import batch_tuning as tuning
 import director_audio as da
+from job_lock import Job, JobBusy
 import mo2_pipeline as pipe
 from voice_profiles import VoiceProfileStore
 
@@ -53,8 +54,9 @@ def measure(lines, out, workers, engine="voxcpm", seed=None):
     if baseline:
         monitor.start()
     try:
-        summary = pipe.run_generation(lines, out, engine_name=engine, perf={"gpu_workers": workers},
-                                      on_progress=tick, benchmark_seed=seed)
+        with Job("本地基准"):
+            summary = pipe.run_generation(lines, out, engine_name=engine, perf={"gpu_workers": workers},
+                                          on_progress=tick, benchmark_seed=seed)
     finally:
         stop.set()
         if baseline:

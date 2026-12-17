@@ -11,7 +11,7 @@ import time
 import wave
 
 import director_audio as da
-from tts_engine import resolve_hf_snapshot, resolve_perf
+from tts_engine import cosyvoice3_model, resolve_hf_snapshot, resolve_perf
 
 ROOT = Path(__file__).resolve().parent
 HISTORY = da.CACHE / "throughput-v2.json"
@@ -22,6 +22,10 @@ log = logging.getLogger(__name__)
 
 # Raise an engine's number only when a code change alters its audio enough to redo finished lines.
 ENGINE_REVISION = {"voxcpm": 1, "qwen": 1, "qwen_design": 1, "cosyvoice3": 1, "indextts2": 1, "fish": 1}
+
+# Before 4.6 a CosyVoice3 model in checkpoints/ was not looked at, and finished lines carry the ID
+# of an empty list. The released weights keep that ID, so upgrading redoes nothing.
+COSYVOICE3_RELEASE = [("flow.pt", 1329116148), ("hift.pt", 83202622), ("llm.pt", 2024669519)]
 
 
 def model_id(engine):
@@ -37,12 +41,19 @@ def model_id(engine):
     if not folder:
         return engine
     home = ROOT / folder
-    weights = resolve_hf_snapshot(home/"hf_cache", "models--"+repo)[0] if repo else home/"checkpoints"
+    if engine == "cosyvoice3":
+        weights = cosyvoice3_model(home)[0]
+    else:
+        weights = resolve_hf_snapshot(home/"hf_cache", "models--"+repo)[0] if repo else home/"checkpoints"
     stamps = []
     if weights:
         for path in sorted(weights.glob("*")):
             if path.suffix.lower() in (".safetensors", ".bin", ".pt", ".pth") and path.is_file():
                 stamps.append((path.name, path.stat().st_size))
+    if engine == "cosyvoice3" and weights == home/"checkpoints"/"Fun-CosyVoice3-0.5B":
+        stamps = [s for s in stamps if s[0] in ("flow.pt", "hift.pt", "llm.pt")]
+        if stamps == COSYVOICE3_RELEASE:
+            stamps = []
     return f"{engine}:r{ENGINE_REVISION[engine]}:{da.digest(stamps)[:16]}"
 
 

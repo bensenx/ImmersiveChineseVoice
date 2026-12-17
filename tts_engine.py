@@ -568,6 +568,16 @@ class VoxCPMEngine(_SubprocessJSONEngine):
         return self._send_request(request)
 
 
+def cosyvoice3_model(cosy_dir: Path) -> tuple[Path | None, Path]:
+    """The complete model CosyVoice3 loads (or None), and the HF_HOME to use."""
+    snapshot, hf_home = resolve_hf_snapshot(
+        Path(cosy_dir) / "hf_cache", "models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512")
+    local = Path(cosy_dir) / "checkpoints" / "Fun-CosyVoice3-0.5B"
+    if not model_files.missing(local, model_files.COSYVOICE3):
+        return local, hf_home
+    return snapshot, hf_home
+
+
 class CosyVoice3Engine(_SubprocessJSONEngine):
     """Fun-CosyVoice3-0.5B (`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`) worker engine."""
 
@@ -576,15 +586,10 @@ class CosyVoice3Engine(_SubprocessJSONEngine):
     def __init__(self, cosy_dir: Path | None = None,
                  model_name: str = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512", **kwargs):
         self._cosy_dir = Path(cosy_dir or (PROJECT_ROOT / "cosyvoice"))
-        hf_cache = self._cosy_dir / "hf_cache"
-        snap_dir, winning_hf_home = resolve_hf_snapshot(
-            hf_cache, "models--FunAudioLLM--Fun-CosyVoice3-0.5B-2512"
-        )
-        local_ckpt = self._cosy_dir / "checkpoints" / "Fun-CosyVoice3-0.5B"
-        has_local_ckpt = (local_ckpt / "cosyvoice3.yaml").exists() or (local_ckpt / "llm.pt").exists()
-        effective_model = str(local_ckpt) if has_local_ckpt else (str(snap_dir) if snap_dir is not None else model_name)
+        model_dir, winning_hf_home = cosyvoice3_model(self._cosy_dir)
+        effective_model = str(model_dir or model_name)
         overrides = {"HF_HOME": str(winning_hf_home)}
-        if has_local_ckpt or snap_dir is not None:
+        if model_dir is not None:
             overrides["HF_HUB_OFFLINE"] = "1"
             overrides["TRANSFORMERS_OFFLINE"] = "1"
         super().__init__(

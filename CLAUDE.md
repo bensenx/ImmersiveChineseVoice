@@ -152,10 +152,11 @@ The bank is sized to `TARGET_SECONDS = 14.0` because `infer_v2.py` truncates the
 - **`refresh_scans()` drops every scan and text cache.** Call it wherever the user asks to look again. Nothing else notices a file added to an enabled mod.
 - **Take `job_lock.Job(name)` at entry points** (web handlers, `icv_ctl._JOBS`) for anything that uses the GPU or rewrites generated files. It is not re-entrant, so never take it inside library functions. Release it before emitting the final event, because the page may start the next job at once.
 - **`model_files.py` lists the files a complete model needs.** The installer, `resolve_hf_snapshot` and the web UI share it.
+- **`csv_sync` may only undo its own changes.** `Input/Whitelist.csv` and `Output_CN/Special.csv` hold rows typed by hand. `UserSelections.whitelist_added` and `special_before` record what the sync added or overwrote.
 
 ### Testing
 ```
-uv run pytest              # 138 tests, ~12s; gpu/external markers excluded by default
+uv run pytest              # 290+ tests, ~1 min; gpu/external markers excluded by default
 uv run scripts/smoke.py    # end-to-end resume/skip scenarios, 22 checks, ~2s
 ```
 

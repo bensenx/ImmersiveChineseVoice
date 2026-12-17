@@ -123,8 +123,13 @@ def _take(root, key, current, directory, draft, engine):
     return info["id"]
 
 
-def _identity(row):
-    return da.digest([da.fingerprint(row["fuz_path"]), row["spoken_text"], row["splice_prefix_sec"],
+def is_revision(row, path):
+    """Whether the file at `path` is the recording that `row` was read from."""
+    return _identity(row, path) == row["revision"]
+
+
+def _identity(row, path=None):
+    return da.digest([da.fingerprint(path or row["fuz_path"]), row["spoken_text"], row["splice_prefix_sec"],
                       row["splice_tail_from_sec"]])
 
 
