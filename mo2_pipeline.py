@@ -856,6 +856,24 @@ def resolve_mod_owned_voice_keys(
     mods_dir = Path(mo2_root) / "mods"
     extractor: BSAExtractor | None = None
 
+    def _add_bsa_keys(mscan: ModContent) -> None:
+        nonlocal extractor
+        for bsa_p in mscan.bsa_files:
+            rels = fast_list_bsa_voice_files(bsa_p)
+            if rels is None:
+                if extractor is None:
+                    extractor = _build_bsa_extractor()
+                try:
+                    rels = extractor.list_voice_files(bsa_p)
+                except Exception as exc:
+                    logger.debug("BSA key listing skipped for %s: %s", bsa_p.name, exc)
+                    continue
+            for rp in rels:
+                plg, vt = _parse_voice_path(rp)
+                if plg and vt:
+                    keys.add(make_voice_key(plg, vt, rp.stem))
+
+    bsa_seen: set[str] = set()
     for mname in (mod_names or []):
         mdir = mods_dir / mname
         if not mdir.is_dir():
@@ -865,22 +883,18 @@ def resolve_mod_owned_voice_keys(
             plg, vt = _parse_voice_path(vf.relative_path)
             if plg and vt:
                 keys.add(make_voice_key(plg, vt, vf.relative_path.stem))
+        if mscan.bsa_files:
+            _add_bsa_keys(mscan)
+            bsa_seen.add(mname)
 
     for mname in (bsa_mod_names or []):
+        if mname in bsa_seen:
+            continue
         mdir = mods_dir / mname
         if not mdir.is_dir():
             continue
         mscan = scan_mod_folder(mdir)
-        for bsa_p in mscan.bsa_files:
-            rels = fast_list_bsa_voice_files(bsa_p)
-            if rels is None:
-                if extractor is None:
-                    extractor = _build_bsa_extractor()
-                rels = extractor.list_voice_files(bsa_p)
-            for rp in rels:
-                plg, vt = _parse_voice_path(rp)
-                if plg and vt:
-                    keys.add(make_voice_key(plg, vt, rp.stem))
+        _add_bsa_keys(mscan)
 
     return keys
 
@@ -955,6 +969,7 @@ def build_work_list(
 
     sources: list[VoiceSource] = []
     mod_priority = {mod.name: mod.priority for mod in config.load_modlist()}
+    hybrid_bsa_mods: list[str] = []
     for mod in selected_scans:
         priority = mod_priority.get(mod.name, VANILLA_PRIORITY - 1)
         for vf in mod.loose_voice_files:
@@ -965,8 +980,22 @@ def build_work_list(
                 absolute_path=vf.absolute_path,
                 from_bsa=False,
             ))
+        # Hybrid mods carry BOTH loose `sound/voice/` overrides/patches AND voice `.bsa` archives
+        # in the same mod folder (e.g. Kaidan, Amorous Adventures Extended). Include their voiced
+        # BSAs automatically; `build_winning_files` guarantees loose files beat BSA at equal priority.
+        if mod.bsa_files:
+            has_voiced_bsa = False
+            for bsa_p in mod.bsa_files:
+                fast_rels = fast_list_bsa_voice_files(bsa_p)
+                if fast_rels is None or len(fast_rels) > 0:
+                    has_voiced_bsa = True
+                    break
+            if has_voiced_bsa:
+                hybrid_bsa_mods.append(mod.name)
+
+    effective_bsa_mod_names = list(dict.fromkeys([*selected_bsa_mod_names, *hybrid_bsa_mods]))
     sources.extend(_collect_bsa_sources(
-        config, selected_vanilla_bsas, selected_bsa_mod_names, mod_priority,
+        config, selected_vanilla_bsas, effective_bsa_mod_names, mod_priority,
     ))
 
     # Automatically upgrade any selected file that is overridden by a higher-priority

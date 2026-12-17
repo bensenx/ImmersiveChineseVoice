@@ -306,7 +306,7 @@ def read_bsa_ilstrings(bsa_path: Path) -> dict[str, dict[int, str]]:
             for frec in folder_recs:
                 cnt = frec[1]
                 nlen = f.read(1)[0]
-                fname = f.read(nlen).rstrip(b"\x00").decode("latin-1", errors="replace").replace("/", "\\")
+                fname = f.read(nlen).rstrip(b"\x00").decode("latin-1", errors="replace").replace("/", "\\").strip("\\")
                 if fname.lower() == "strings":
                     has_strings_folder = True
                 frecs = [struct.unpack("<QII", f.read(16)) for _ in range(cnt)]
@@ -837,6 +837,7 @@ def load_dsd_dialogue_lines(
                     continue
                 if not isinstance(entries, list):
                     continue
+                parsed_entries: list[tuple[dict, int, str, int | None]] = []
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
@@ -851,9 +852,31 @@ def load_dsd_dialogue_lines(
                     owner = m.group(2).strip()
                     if owner.lower() not in relevant_owners:
                         continue
-                    local_mask = 0x00000FFF if owner.lower().endswith(".esl") else 0x00FFFFFF
+                    raw_idx_val = entry.get("index")
+                    raw_idx: int | None
+                    if raw_idx_val is None or raw_idx_val == "":
+                        raw_idx = None
+                    else:
+                        try:
+                            raw_idx = int(raw_idx_val)
+                        except (TypeError, ValueError):
+                            raw_idx = None
+                    parsed_entries.append((entry, fid_int, owner, raw_idx))
+
+                # Dynamic String Distributor JSONs may index INFO NAM1 responses as
+                # 0-based (0, 1, 2 -> _1, _2, _3) or 1-based (1, 2, 3 -> _1, _2, _3).
+                is_zero_based = any(ridx == 0 for _, _, _, ridx in parsed_entries)
+
+                for entry, fid_int, owner, raw_idx in parsed_entries:
+                    is_fe_light = ((fid_int >> 24) & 0xFF) == 0xFE
+                    local_mask = 0x00000FFF if (is_fe_light or owner.lower().endswith(".esl")) else 0x00FFFFFF
                     local_fid = fid_int & local_mask
-                    resp_num = int(entry.get("index") or 1)
+                    if raw_idx is None:
+                        resp_num = 1
+                    elif is_zero_based:
+                        resp_num = raw_idx + 1 if raw_idx >= 0 else 1
+                    else:
+                        resp_num = raw_idx if raw_idx > 0 else 1
                     edid = str(entry.get("editor_id") or "").strip()
                     if edid.lower() == "null":
                         edid = ""

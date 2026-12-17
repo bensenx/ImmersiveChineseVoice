@@ -30,7 +30,12 @@ import director_review as review
 from job_lock import Job, JobBusy
 from audio_fx import detect_leading_burst_split
 from filter_logic import BLOCKED_TEXTS, diagnose_tts_script_line, load_blocklist, should_skip_voice
-from mo2_integration.bsa_extractor import fast_list_bsa_voice_files
+from mo2_integration.bsa_extractor import (
+    BSAExtractor,
+    BSAExtractorError,
+    fast_list_bsa_voice_files,
+    locate_bsa_tool,
+)
 from mo2_integration.csv_sync import sync_selections_to_csv
 from mo2_integration.mo2_config import MO2Config, MO2ConfigError
 from mo2_integration.progress_tracker import ProgressTracker, format_seconds
@@ -1057,27 +1062,42 @@ def _build_scan_payload(mo2_path: Path, csv_path_raw: str | Path | None) -> dict
     refresh_scans()
     scans = get_scan_all_mods_cached(config)
 
-    # Pre-probe BSA-only mods via pure-Python binary BSA header table (<100ms for 180+ BSAs)
-    # so voiced BSAs (Inigo, Forgotten City, Alternate Start, GDO) get true counts & coverage,
-    # while 0-voice texture/mesh BSAs are filtered out of `bsa_only_mods`.
+    # Pre-probe ALL mods containing `.bsa` files (including hybrid mods that ship both
+    # loose `sound/voice/` files AND voiced `.bsa` archives in the same folder) via the
+    # pure-Python binary BSA header table (<100ms for 180+ BSAs), falling back to BSArch
+    # only for unrecognized archive headers. 0-voice texture/mesh BSAs are filtered out.
     bsa_rels_by_mod: dict[str, list[Path]] = {}
     bsa_unrecognized_mods: set[str] = set()
     bsa_non_voice_skipped = 0
+    bsa_extractor: BSAExtractor | None = None
+    bsa_tool_checked = False
     for scan in scans:
-        if not scan.has_audio and scan.has_bsa:
+        if scan.has_bsa:
             mod_bsa_rels: list[Path] = []
             any_unrecognized = False
             for bsa_p in scan.bsa_files:
                 fast_rels = fast_list_bsa_voice_files(bsa_p)
+                if fast_rels is None:
+                    if not bsa_tool_checked:
+                        bsa_tool_checked = True
+                        tool = locate_bsa_tool()
+                        if tool.exists():
+                            bsa_extractor = BSAExtractor(tool_path=tool)
+                    if bsa_extractor is not None:
+                        try:
+                            fast_rels = bsa_extractor.list_voice_files(bsa_p)
+                        except BSAExtractorError as exc:
+                            logger.debug("BSArch list fallback failed for %s: %s", bsa_p.name, exc)
+                            fast_rels = None
                 if fast_rels is None:
                     any_unrecognized = True
                 elif fast_rels:
                     mod_bsa_rels.extend(fast_rels)
             if mod_bsa_rels:
                 bsa_rels_by_mod[scan.name] = mod_bsa_rels
-            elif any_unrecognized:
+            if any_unrecognized:
                 bsa_unrecognized_mods.add(scan.name)
-            else:
+            elif not mod_bsa_rels and not scan.has_audio:
                 bsa_non_voice_skipped += 1
 
     all_voice_rels = [vf.relative_path for s in scans for vf in s.loose_voice_files]
@@ -1097,16 +1117,29 @@ def _build_scan_payload(mo2_path: Path, csv_path_raw: str | Path | None) -> dict
 
     for scan in scans:
         if scan.has_audio:
-            rel_paths = [vf.relative_path for vf in scan.loose_voice_files]
+            loose_rels = [vf.relative_path for vf in scan.loose_voice_files]
+            bsa_rels = bsa_rels_by_mod.get(scan.name, [])
+            # Merge BSA voices first, then loose voices so loose files win on overlap and
+            # hybrid mods (loose + BSA voices) report their true combined voice count & coverage.
+            merged_map: dict[str, Path] = {}
+            for rp in bsa_rels:
+                merged_map[rp.with_suffix("").as_posix().lower()] = rp
+            for rp in loose_rels:
+                merged_map[rp.with_suffix("").as_posix().lower()] = rp
+            rel_paths = list(merged_map.values())
             cov = coverage.coverage_for(rel_paths)
-            voiced_cnt = 0
-            if existing_voiced and rel_paths:
-                for rp in rel_paths:
-                    if rp.with_suffix("").as_posix().lower() in existing_voiced:
-                        voiced_cnt += 1
+            voiced_cnt = (
+                sum(1 for k in merged_map if k in existing_voiced)
+                if (existing_voiced and merged_map)
+                else 0
+            )
+            loose_keys = {rp.with_suffix("").as_posix().lower() for rp in loose_rels}
+            bsa_extra_cnt = sum(1 for k in merged_map if k not in loose_keys)
             loose_audio_mods.append({
                 "name": scan.name,
-                "voice_count": scan.total_voice_count,
+                "voice_count": len(rel_paths),
+                "loose_voice_count": len(loose_keys),
+                "bsa_voice_count": bsa_extra_cnt,
                 "bsa_count": len(scan.bsa_files),
                 "size_bytes": scan.total_size_bytes,
                 "coverage_covered": cov.covered,

@@ -96,6 +96,7 @@ def fast_list_bsa_voice_files(bsa_path: Path) -> list[Path] | None:
                     fname_raw.rstrip(b"\x00")
                     .decode("latin-1", errors="replace")
                     .replace("\\", "/")
+                    .strip("/")
                 )
                 f.seek(cnt * 16, 1)
                 if folder_name.lower().startswith("sound/voice/"):
@@ -213,7 +214,7 @@ class BSAExtractor:
 
         voice_files: list[Path] = []
         for line in result.stdout.splitlines():
-            path_str = line.strip().replace("\\", "/")
+            path_str = line.strip().replace("\\", "/").lstrip("/")
             # BSArch's listing prefix lines (header, flags, "Files: 118", etc.)
             # never start with "sound/voice/", so this filter rejects them.
             if not path_str.lower().startswith("sound/voice/"):
