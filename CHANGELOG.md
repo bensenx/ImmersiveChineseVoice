@@ -1,10 +1,10 @@
 # Changelog
 
-## 4.6.1 - 未发布
+## 4.6.1 - 2026-12-16
 
 - 修复同一 Mod 目录同时包含松散语音和含语音 `.bsa` 时（如《凯耶-Kaidan》《爱的大冒险扩展》等混合型 Mod），扫描和构建清单会丢弃全部 BSA 语音的问题。现自动合并松散与 BSA 语音并按路径去重，同名时松散文件优先。
 - 修复 BSA 路径含前导/尾随斜杠时漏扫，以及多 BSA Mod 中个别归档无法快速读取头表时未回退 `BSArch` 列表的问题。
-- 修复 Dynamic String Distributor（DSD）多句回复（`INFO NAM1`）使用 0-based 索引时第 2 句覆盖第 1 句的问题，并兼容 `0xFE` 轻插件 FormID。
+- 修复 Dynamic String Distributor（DSD）多句回复（`INFO NAM1`）从 0 开始编号时第 2 句覆盖第 1 句的问题，并兼容 `0xFE` 轻插件 FormID。编号方式按每条对话单独判断，不影响同一文件中的其他台词。
 
 ## 4.6.0 - 2026-12-16
 

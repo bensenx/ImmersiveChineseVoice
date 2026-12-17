@@ -838,6 +838,7 @@ def load_dsd_dialogue_lines(
                 if not isinstance(entries, list):
                     continue
                 parsed_entries: list[tuple[dict, int, str, int | None]] = []
+                zero_based: set[tuple[str, int]] = set()
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
@@ -861,19 +862,19 @@ def load_dsd_dialogue_lines(
                             raw_idx = int(raw_idx_val)
                         except (TypeError, ValueError):
                             raw_idx = None
-                    parsed_entries.append((entry, fid_int, owner, raw_idx))
-
-                # Dynamic String Distributor JSONs may index INFO NAM1 responses as
-                # 0-based (0, 1, 2 -> _1, _2, _3) or 1-based (1, 2, 3 -> _1, _2, _3).
-                is_zero_based = any(ridx == 0 for _, _, _, ridx in parsed_entries)
-
-                for entry, fid_int, owner, raw_idx in parsed_entries:
                     is_fe_light = ((fid_int >> 24) & 0xFF) == 0xFE
                     local_mask = 0x00000FFF if (is_fe_light or owner.lower().endswith(".esl")) else 0x00FFFFFF
                     local_fid = fid_int & local_mask
+                    parsed_entries.append((entry, local_fid, owner, raw_idx))
+                    if raw_idx == 0:
+                        zero_based.add((owner.lower(), local_fid))
+
+                # DSD's index is the game's response number, which starts at 1. Some files count from
+                # 0 instead. Decide per dialogue: one stray 0 must not shift the rest of the file.
+                for entry, local_fid, owner, raw_idx in parsed_entries:
                     if raw_idx is None:
                         resp_num = 1
-                    elif is_zero_based:
+                    elif (owner.lower(), local_fid) in zero_based:
                         resp_num = raw_idx + 1 if raw_idx >= 0 else 1
                     else:
                         resp_num = raw_idx if raw_idx > 0 else 1

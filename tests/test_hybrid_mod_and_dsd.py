@@ -4,7 +4,7 @@
      and `resolve_mod_owned_voice_keys`).
   2. BSA folder paths with leading/trailing slashes (`\\sound\\voice\\...\\`) and
      multi-BSA fallback to `BSArch -list` when one archive fails fast binary probing.
-  3. Dynamic String Distributor (`DSD`) 0-based (`0, 1, 2 -> _1, _2, _3`) and 1-based
+  3. Dynamic String Distributor (`DSD`) 0-based, decided per dialogue (`0, 1, 2 -> _1, _2, _3`) and 1-based
      (`1, 2 -> _1, _2`) `INFO NAM1` response indexing plus `0xFE` ESL-flagged `.esp` IDs.
 """
 from __future__ import annotations
@@ -292,3 +292,20 @@ def test_dsd_zero_based_and_one_based_multi_response_and_fe_esl_formid(tmp_path:
     assert cov.get_chinese("lp__0000080a_1", "LightPatch.esp", "femaleyoungeager") == "轻插件第一句。"
     assert cov.get_chinese("ob__00005555_1", "OneBased.esp", "malecommoner") == "一基第一句。"
     assert cov.get_chinese("ob__00005555_2", "OneBased.esp", "malecommoner") == "一基第二句。"
+
+
+def test_dsd_stray_zero_does_not_shift_other_dialogue(tmp_path: Path):
+    """One file mixing 1-based lines, a lone index 0 and a 0-based dialogue."""
+    folder = tmp_path / "SKSE" / "Plugins" / "DynamicStringDistributor" / "Mix.esp"
+    folder.mkdir(parents=True)
+    rows = [("1111", 1, "甲一"), ("1111", 2, "甲二"), ("2222", 0, "乙一"),
+            ("3333", 0, "丙一"), ("3333", 2, "丙三"), ("4444", 2, "丁二")]
+    (folder / "mix.json").write_text(json.dumps([
+        {"form_id": f"0000{fid}|Mix.esp", "index": n, "type": "INFO NAM1", "string": text}
+        for fid, n, text in rows], ensure_ascii=False), encoding="utf-8")
+    lines = {f"{fid}_{n}": Path(f"sound/voice/Mix.esp/malecommoner/a__0000{fid}_{n}.fuz")
+             for fid in ("1111", "2222", "3333", "4444") for n in (1, 2, 3)}
+    cov, _ = build_esp_coverage_for_voice_files([], list(lines.values()), strings_search_roots=[tmp_path])
+    found = {k: cov.get_chinese(p.stem, "Mix.esp", "malecommoner") for k, p in lines.items()}
+    assert {k: v for k, v in found.items() if v} == {
+        "1111_1": "甲一", "1111_2": "甲二", "2222_1": "乙一", "3333_1": "丙一", "3333_3": "丙三", "4444_2": "丁二"}
